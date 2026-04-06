@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { ReactNode } from 'react';
-import { IconPlus, IconSeries } from './ui-icons';
+import { IconPlus, IconSeries, IconStudio } from './ui-icons';
 
 function navClass(pathname: string, target: string) {
   if (pathname === target || pathname.startsWith(`${target}/`)) {
@@ -22,33 +22,54 @@ export function ShellFrame({ children }: { children: ReactNode }) {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <Link href="/series" className="brand">
-            <span className="brand-mark" aria-hidden="true" />
-            <span>
-              <strong>Video Gen Console</strong>
-            </span>
+      <aside className="side-rail">
+        <Link href="/series" className="brand">
+          <span className="brand-mark" aria-hidden="true" />
+          <span>
+            <strong>Video Gen Studio</strong>
+          </span>
+        </Link>
+
+        <nav className="topnav side-nav" aria-label="主导航">
+          <Link href="/series" className={navClass(pathname, '/series')}>
+            <IconSeries size={15} />
+            系列列表
           </Link>
+          <Link href="/series/new" className={navClass(pathname, '/series/new')}>
+            <IconPlus size={15} />
+            新建系列
+          </Link>
+        </nav>
 
-          <nav className="topnav" aria-label="主导航">
-            <Link href="/series" className={navClass(pathname, '/series')}>
-              <IconSeries size={15} />
-              系列列表
-            </Link>
-            <Link href="/series/new" className={navClass(pathname, '/series/new')}>
-              <IconPlus size={15} />
-              新建系列
-            </Link>
-          </nav>
-
-          <div className="hud-chip" aria-label="系统状态在线">
-            <span className="dot" />
-            ONLINE
-          </div>
+        <div className="rail-tip card">
+          <p className="mono muted" style={{ margin: 0 }}>
+            AI STUDIO MODE
+          </p>
+          <p style={{ margin: '6px 0 0' }}>以系列为中心，统一脚本与分镜资产复用。</p>
         </div>
-      </header>
-      {children}
+      </aside>
+
+      <div className="workspace-shell">
+        <header className="topbar">
+          <div className="topbar-inner">
+            <div className="meta-row">
+              <span className="meta-pill">
+                <span className="btn-content">
+                  <IconStudio size={13} />
+                  Creative Workspace
+                </span>
+              </span>
+              <span className="meta-pill mono">MODEL: VIDEO-PIPELINE-v1</span>
+            </div>
+
+            <div className="hud-chip" aria-label="系统状态在线">
+              <span className="dot" />
+              ONLINE
+            </div>
+          </div>
+        </header>
+        <div className="workspace-body">{children}</div>
+      </div>
     </div>
   );
 }

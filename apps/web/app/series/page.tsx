@@ -98,25 +98,41 @@ export default function SeriesPage() {
       {error ? (
         <p style={{ color: 'var(--danger)' }}>{error}</p>
       ) : (
-        <section className="series-grid" style={{ marginTop: 14 }}>
-          {rows.map((item) => (
-            <Link key={item.id} href={`/series/${item.id}`} className="card glass-card">
-              <h3 className="title" style={{ marginTop: 0, marginBottom: 8 }}>
-                {item.title}
-              </h3>
-              <p className="muted" style={{ margin: '6px 0' }}>
-                风格：{item.style.slice(0, 36)}
-              </p>
-              <p className="muted" style={{ margin: '6px 0' }}>
-                角色：{item.characterProfile.slice(0, 36)}
-              </p>
-              <div className="meta-row" style={{ marginTop: 8 }}>
-                <span className="status-pill">已生产视频：{item.videoCount}</span>
-                <span className="meta-pill mono">{new Date(item.createdAt).toLocaleDateString('zh-CN')}</span>
-              </div>
-            </Link>
-          ))}
-          {rows.length === 0 ? <div className="card muted">暂无数据</div> : null}
+        <section className="card glass-card series-board" style={{ marginTop: 14 }}>
+          <div className="meta-row" style={{ marginBottom: 12 }}>
+            <span className="meta-pill">Series Cards</span>
+            <span className="meta-pill">{rows.length} 个系列</span>
+          </div>
+          <div className="series-grid">
+            {rows.map((item, idx) => (
+              <Link key={item.id} href={`/series/${item.id}`} className="card glass-card series-card">
+                <div className="meta-row" style={{ marginBottom: 8 }}>
+                  <span className="meta-pill mono">SERIES {String(idx + 1).padStart(2, '0')}</span>
+                </div>
+                <h3 className="title" style={{ marginTop: 0, marginBottom: 8 }}>
+                  {item.title}
+                </h3>
+                <p className="muted" style={{ margin: '6px 0' }}>
+                  风格：{item.style.slice(0, 36)}
+                </p>
+                <p className="muted" style={{ margin: '6px 0' }}>
+                  角色：{item.characterProfile.slice(0, 36)}
+                </p>
+                <div className="meta-row" style={{ marginTop: 8 }}>
+                  <span className="status-pill">已生产视频：{item.videoCount}</span>
+                  <span className="meta-pill mono">{new Date(item.createdAt).toLocaleDateString('zh-CN')}</span>
+                </div>
+              </Link>
+            ))}
+            {rows.length === 0 ? (
+              <div className="card muted series-empty">暂无数据，先创建第一个视频系列。</div>
+            ) : null}
+          </div>
+          {rows.length > 0 ? (
+            <div className="meta-row" style={{ marginTop: 12 }}>
+              <span className="meta-pill mono">点击卡片进入该系列视频列表与创作工作台</span>
+            </div>
+          ) : null}
         </section>
       )}
     </main>
