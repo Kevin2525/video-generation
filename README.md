@@ -60,8 +60,3 @@ npm run dev:web
 - `POST /api/media/register`
 - `GET /api/media/:id/presigned-url`
 
-## 默认管理员
-- Email: `admin@video.local`
-- Password: `Admin@123456`
-
-可通过 `SEED_ADMIN_EMAIL`、`SEED_ADMIN_PASSWORD` 在 `apps/api/.env` 覆盖。
