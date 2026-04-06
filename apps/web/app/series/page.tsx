@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 import { apiRequest, getToken } from '@/lib/api';
+import { IconLogin, IconPlus, IconSearch } from '../components/ui-icons';
 
 interface SeriesItem {
   id: string;
@@ -46,25 +47,33 @@ export default function SeriesPage() {
 
   return (
     <main className="page">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+      <section className="card glass-card header-row">
         <div>
-          <h1 className="title" style={{ margin: 0 }}>
-            视频系列列表
-          </h1>
+          <h1 className="title hero-title">视频系列列表</h1>
           <p className="muted">管理系列框架，进入系列后可预览和创作视频。</p>
+          <div className="meta-row">
+            <span className="meta-pill">Series Console</span>
+            <span className="meta-pill">Pipeline Ready</span>
+          </div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <Link href="/login" className="btn btn-ghost">
-            重新登录
+            <span className="btn-content">
+              <IconLogin size={15} />
+              重新登录
+            </span>
           </Link>
           <Link href="/series/new" className="btn btn-primary">
-            新建系列
+            <span className="btn-content">
+              <IconPlus size={15} />
+              新建系列
+            </span>
           </Link>
         </div>
-      </div>
+      </section>
 
       <section className="card" style={{ marginTop: 14 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 180px 120px', gap: 10 }}>
+        <div className="toolbar-grid">
           <input
             className="input"
             placeholder="搜索风格/角色/标题"
@@ -78,17 +87,20 @@ export default function SeriesPage() {
             <option value="videoCount_asc">视频数 ↑</option>
           </select>
           <button className="btn btn-primary" onClick={load} disabled={loading}>
-            {loading ? '加载中' : '搜索'}
+            <span className="btn-content">
+              <IconSearch size={15} />
+              {loading ? '加载中' : '搜索'}
+            </span>
           </button>
         </div>
       </section>
 
       {error ? (
-        <p style={{ color: '#b42318' }}>{error}</p>
+        <p style={{ color: 'var(--danger)' }}>{error}</p>
       ) : (
         <section className="series-grid" style={{ marginTop: 14 }}>
           {rows.map((item) => (
-            <Link key={item.id} href={`/series/${item.id}`} className="card">
+            <Link key={item.id} href={`/series/${item.id}`} className="card glass-card">
               <h3 className="title" style={{ marginTop: 0, marginBottom: 8 }}>
                 {item.title}
               </h3>
@@ -98,7 +110,10 @@ export default function SeriesPage() {
               <p className="muted" style={{ margin: '6px 0' }}>
                 角色：{item.characterProfile.slice(0, 36)}
               </p>
-              <p style={{ margin: '6px 0' }}>已生产视频：{item.videoCount}</p>
+              <div className="meta-row" style={{ marginTop: 8 }}>
+                <span className="status-pill">已生产视频：{item.videoCount}</span>
+                <span className="meta-pill mono">{new Date(item.createdAt).toLocaleDateString('zh-CN')}</span>
+              </div>
             </Link>
           ))}
           {rows.length === 0 ? <div className="card muted">暂无数据</div> : null}

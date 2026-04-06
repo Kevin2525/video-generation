@@ -4,6 +4,15 @@ import Link from 'next/link';
 import { FormEvent, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { apiRequest } from '@/lib/api';
+import {
+  IconBack,
+  IconClip,
+  IconCompose,
+  IconFrame,
+  IconScript,
+  IconSearch,
+  IconStudio,
+} from '../../../components/ui-icons';
 
 type EpisodeDetail = {
   id: string;
@@ -35,6 +44,12 @@ export default function EpisodeStudioPage() {
   const [error, setError] = useState('');
   const [loadingEpisode, setLoadingEpisode] = useState(true);
   const [mediaPreviewUrls, setMediaPreviewUrls] = useState<Record<string, string>>({});
+
+  function statusClass(status: string) {
+    if (status === 'FAILED') return 'status-pill error';
+    if (status === 'PENDING' || status === 'RUNNING') return 'status-pill warn';
+    return 'status-pill';
+  }
 
   function resolveErrorMessage(err: unknown, fallback: string) {
     if (err instanceof Error) {
@@ -192,27 +207,112 @@ export default function EpisodeStudioPage() {
 
   return (
     <main className="page">
-      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+      <section className="card glass-card header-row">
         <div>
-          <h1 className="title" style={{ margin: 0 }}>
+          <h1 className="title hero-title">
             创作工作台 · {loadingEpisode ? '加载中' : episode?.title ?? '加载失败'}
           </h1>
-          <p className="muted">状态：{episode?.status ?? '-'}</p>
+          <div className="meta-row">
+            <span className={statusClass(episode?.status ?? 'PENDING')}>状态：{episode?.status ?? '-'}</span>
+            <span className="meta-pill">Studio Pipeline</span>
+          </div>
         </div>
         <Link href={episode ? `/series/${episode.series.id}` : '/series'} className="btn btn-ghost">
-          返回系列
+          <span className="btn-content">
+            <IconBack size={15} />
+            返回系列
+          </span>
         </Link>
-      </div>
-
-      {error ? <p style={{ color: '#b42318' }}>{error}</p> : null}
-      {job ? (
-        <p className="card">
-          当前任务 {job.id}：<strong>{job.status}</strong> {job.errorMessage ? `，错误：${job.errorMessage}` : ''}
-        </p>
-      ) : null}
+      </section>
 
       <section className="card" style={{ marginTop: 12 }}>
-        <h2 className="title" style={{ marginTop: 0 }}>
+        <div className="step-flow">
+          <div className="step-item">
+            <p style={{ margin: 0 }}>
+              <span className="step-index">1</span>
+              <strong>脚本改写</strong>
+            </p>
+            <p style={{ margin: '6px 0 0' }}>
+              <span className="meta-pill">
+                <span className="btn-content">
+                  <IconScript size={13} />
+                  Script
+                </span>
+              </span>
+            </p>
+            <p className="muted" style={{ margin: '6px 0 0' }}>
+              输入原文并确认最终版本
+            </p>
+          </div>
+          <div className="step-item">
+            <p style={{ margin: 0 }}>
+              <span className="step-index">2</span>
+              <strong>关键帧生成</strong>
+            </p>
+            <p style={{ margin: '6px 0 0' }}>
+              <span className="meta-pill">
+                <span className="btn-content">
+                  <IconFrame size={13} />
+                  Keyframe
+                </span>
+              </span>
+            </p>
+            <p className="muted" style={{ margin: '6px 0 0' }}>
+              按分镜批量生成并可单帧优化
+            </p>
+          </div>
+          <div className="step-item">
+            <p style={{ margin: 0 }}>
+              <span className="step-index">3</span>
+              <strong>分镜视频</strong>
+            </p>
+            <p style={{ margin: '6px 0 0' }}>
+              <span className="meta-pill">
+                <span className="btn-content">
+                  <IconClip size={13} />
+                  Clip
+                </span>
+              </span>
+            </p>
+            <p className="muted" style={{ margin: '6px 0 0' }}>
+              生成 3-5 秒分镜动态片段
+            </p>
+          </div>
+          <div className="step-item">
+            <p style={{ margin: 0 }}>
+              <span className="step-index">4</span>
+              <strong>剪辑合成</strong>
+            </p>
+            <p style={{ margin: '6px 0 0' }}>
+              <span className="meta-pill">
+                <span className="btn-content">
+                  <IconCompose size={13} />
+                  Compose
+                </span>
+              </span>
+            </p>
+            <p className="muted" style={{ margin: '6px 0 0' }}>
+              合成旁白与字幕后导出成片
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {error ? <p style={{ color: 'var(--danger)' }}>{error}</p> : null}
+      {job ? (
+        <div className="card" style={{ marginTop: 12 }}>
+          <div className="meta-row">
+            <span className={statusClass(job.status)}>当前任务：{job.status}</span>
+            <span className="meta-pill mono">{job.id}</span>
+          </div>
+          {job.errorMessage ? (
+            <p style={{ color: 'var(--danger)', marginBottom: 0, marginTop: 8 }}>错误：{job.errorMessage}</p>
+          ) : null}
+        </div>
+      ) : null}
+
+      <section className="card glass-card" style={{ marginTop: 12 }}>
+        <h2 className="title section-title">
           第一步：生成视频脚本
         </h2>
         <textarea
@@ -227,13 +327,19 @@ export default function EpisodeStudioPage() {
             className="btn btn-primary"
             onClick={() => trigger(`/episodes/${id}/script/generate`, { textInputs: [scriptInput] })}
           >
-            生成脚本
+            <span className="btn-content">
+              <IconScript size={15} />
+              生成脚本
+            </span>
           </button>
           <button
             className="btn btn-ghost"
             onClick={() => trigger(`/episodes/${id}/script/generate`, { textInputs: [scriptInput] })}
           >
-            重新生成
+            <span className="btn-content">
+              <IconSearch size={15} />
+              重新生成
+            </span>
           </button>
         </div>
         <form onSubmit={confirmScript} style={{ marginTop: 10 }}>
@@ -244,17 +350,23 @@ export default function EpisodeStudioPage() {
             onChange={(e) => setConfirmedScript(e.target.value)}
           />
           <button className="btn btn-primary" type="submit" style={{ marginTop: 8 }}>
-            确认脚本
+            <span className="btn-content">
+              <IconStudio size={15} />
+              确认脚本
+            </span>
           </button>
         </form>
       </section>
 
-      <section className="card" style={{ marginTop: 12 }}>
-        <h2 className="title" style={{ marginTop: 0 }}>
+      <section className="card glass-card" style={{ marginTop: 12 }}>
+        <h2 className="title section-title">
           第二步：分镜关键帧
         </h2>
         <button className="btn btn-primary" onClick={() => trigger(`/episodes/${id}/scenes/keyframes/generate`)}>
-          批量生成关键帧
+          <span className="btn-content">
+            <IconFrame size={15} />
+            批量生成关键帧
+          </span>
         </button>
         <div className="grid" style={{ marginTop: 10 }}>
           {episode?.scenes.map((scene) => (
@@ -265,38 +377,35 @@ export default function EpisodeStudioPage() {
               {scene.keyframes[0]?.media ? (
                 <>
                   {getMediaUrl(scene.keyframes[0].media) ? (
-                    <img
-                      src={getMediaUrl(scene.keyframes[0].media)}
-                      alt={`分镜${scene.sceneIndex}关键帧`}
-                      style={{
-                        width: '100%',
-                        maxHeight: 320,
-                        objectFit: 'cover',
-                        borderRadius: 8,
-                        border: '1px solid #e4e7ec',
-                        marginBottom: 6,
-                      }}
-                    />
+                    <div className="media-frame" style={{ marginBottom: 8 }}>
+                      <img src={getMediaUrl(scene.keyframes[0].media)} alt={`分镜${scene.sceneIndex}关键帧`} />
+                    </div>
                   ) : null}
-                  <p className="muted">关键帧：{scene.keyframes[0].media.objectKey}</p>
+                  <p className="muted mono">关键帧：{scene.keyframes[0].media.objectKey}</p>
                 </>
               ) : (
                 <p className="muted">暂无关键帧</p>
               )}
               <button className="btn btn-ghost" onClick={() => regenerateKeyframe(scene.id)}>
-                优化此关键帧
+                <span className="btn-content">
+                  <IconSearch size={15} />
+                  优化此关键帧
+                </span>
               </button>
             </div>
           ))}
         </div>
       </section>
 
-      <section className="card" style={{ marginTop: 12 }}>
-        <h2 className="title" style={{ marginTop: 0 }}>
+      <section className="card glass-card" style={{ marginTop: 12 }}>
+        <h2 className="title section-title">
           第三步：分镜视频分片
         </h2>
         <button className="btn btn-primary" onClick={() => trigger(`/episodes/${id}/scenes/clips/generate`)}>
-          批量生成分镜视频
+          <span className="btn-content">
+            <IconClip size={15} />
+            批量生成分镜视频
+          </span>
         </button>
         <div className="grid" style={{ marginTop: 10 }}>
           {episode?.scenes.map((scene) => (
@@ -307,39 +416,31 @@ export default function EpisodeStudioPage() {
               {scene.clips[0]?.media ? (
                 <>
                   {getMediaUrl(scene.clips[0].media) ? (
-                    <video
-                      src={getMediaUrl(scene.clips[0].media)}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      style={{
-                        width: '100%',
-                        maxHeight: 320,
-                        borderRadius: 8,
-                        border: '1px solid #e4e7ec',
-                        marginBottom: 6,
-                        background: '#0f172a',
-                      }}
-                    />
+                    <div className="media-frame" style={{ marginBottom: 8 }}>
+                      <video src={getMediaUrl(scene.clips[0].media)} controls playsInline preload="metadata" />
+                    </div>
                   ) : null}
-                  <p className="muted">视频分片：{scene.clips[0].media.objectKey}</p>
+                  <p className="muted mono">视频分片：{scene.clips[0].media.objectKey}</p>
                 </>
               ) : (
                 <p className="muted">暂无视频分片</p>
               )}
               <button className="btn btn-ghost" onClick={() => regenerateClip(scene.id)}>
-                优化此视频分片
+                <span className="btn-content">
+                  <IconSearch size={15} />
+                  优化此视频分片
+                </span>
               </button>
             </div>
           ))}
         </div>
       </section>
 
-      <section className="card" style={{ marginTop: 12 }}>
-        <h2 className="title" style={{ marginTop: 0 }}>
+      <section className="card glass-card" style={{ marginTop: 12 }}>
+        <h2 className="title section-title">
           第四步：剪辑合成
         </h2>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px auto', gap: 8 }}>
+        <div className="compose-grid">
           <input
             className="input"
             value={composeVoice}
@@ -350,14 +451,20 @@ export default function EpisodeStudioPage() {
             className="btn btn-primary"
             onClick={() => trigger(`/episodes/${id}/compose`, { narrationMode: 'tts', voice: composeVoice })}
           >
-            合成视频
+            <span className="btn-content">
+              <IconCompose size={15} />
+              合成视频
+            </span>
           </button>
           <button className="btn btn-ghost" onClick={confirmCompose}>
-            确认成片
+            <span className="btn-content">
+              <IconStudio size={15} />
+              确认成片
+            </span>
           </button>
         </div>
         {latestOutputMediaId ? (
-          <p style={{ marginTop: 10 }}>
+          <p className="mono" style={{ marginTop: 10 }}>
             成片输出：{latestOutputMediaId}（可用 `GET /api/media/{latestOutputMediaId}/presigned-url` 下载）
           </p>
         ) : null}

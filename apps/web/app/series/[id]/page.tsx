@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { apiRequest, getToken } from '@/lib/api';
+import { IconBack, IconCompose, IconCopy, IconPlus } from '../../components/ui-icons';
 
 interface SeriesDetail {
   id: string;
@@ -21,6 +22,12 @@ export default function SeriesDetailPage() {
   const [title, setTitle] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  function statusClass(status: string) {
+    if (status === 'FAILED') return 'status-pill error';
+    if (status === 'PENDING' || status === 'RUNNING') return 'status-pill warn';
+    return 'status-pill';
+  }
 
   async function load() {
     setLoading(true);
@@ -60,24 +67,32 @@ export default function SeriesDetailPage() {
 
   return (
     <main className="page">
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+      <section className="card glass-card header-row">
         <div>
-          <h1 className="title" style={{ margin: 0 }}>
-            {series?.title ?? '系列详情'}
-          </h1>
+          <h1 className="title hero-title">{series?.title ?? '系列详情'}</h1>
           <p className="muted">风格与角色框架已锁定，可继续创作系列视频。</p>
+          <div className="meta-row">
+            <span className="meta-pill">Series Detail</span>
+            <span className="meta-pill">Reusable Template</span>
+          </div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn btn-ghost" onClick={copySeries}>
-            复制为新系列
+            <span className="btn-content">
+              <IconCopy size={15} />
+              复制为新系列
+            </span>
           </button>
           <Link href="/series" className="btn btn-ghost">
-            返回列表
+            <span className="btn-content">
+              <IconBack size={15} />
+              返回列表
+            </span>
           </Link>
         </div>
-      </div>
+      </section>
 
-      {error ? <p style={{ color: '#b42318' }}>{error}</p> : null}
+      {error ? <p style={{ color: 'var(--danger)' }}>{error}</p> : null}
       {loading ? <p className="muted">加载中...</p> : null}
 
       {series ? (
@@ -93,11 +108,11 @@ export default function SeriesDetailPage() {
             </p>
           </section>
 
-          <form className="card" style={{ marginTop: 12 }} onSubmit={createEpisode}>
+          <form className="card glass-card" style={{ marginTop: 12 }} onSubmit={createEpisode}>
             <h3 className="title" style={{ marginTop: 0 }}>
               新建系列视频
             </h3>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px', gap: 10 }}>
+            <div className="inline-form-grid">
               <input
                 className="input"
                 placeholder="输入视频标题"
@@ -105,16 +120,28 @@ export default function SeriesDetailPage() {
                 onChange={(e) => setTitle(e.target.value)}
               />
               <button type="submit" className="btn btn-primary">
-                开始创作
+                <span className="btn-content">
+                  <IconPlus size={15} />
+                  开始创作
+                </span>
               </button>
             </div>
           </form>
 
           <section className="grid" style={{ marginTop: 12 }}>
             {series.episodes.map((ep) => (
-              <Link className="card" href={`/episodes/${ep.id}/studio`} key={ep.id}>
+              <Link className="card glass-card" href={`/episodes/${ep.id}/studio`} key={ep.id}>
                 <h3 style={{ marginTop: 0 }}>{ep.title}</h3>
-                <p className="muted">状态：{ep.status}</p>
+                <div className="meta-row">
+                  <span className={statusClass(ep.status)}>状态：{ep.status}</span>
+                  <span className="meta-pill mono">{new Date(ep.createdAt).toLocaleString('zh-CN')}</span>
+                  <span className="meta-pill">
+                    <span className="btn-content">
+                      <IconCompose size={13} />
+                      进入工作台
+                    </span>
+                  </span>
+                </div>
               </Link>
             ))}
             {series.episodes.length === 0 ? <div className="card muted">暂无系列视频</div> : null}

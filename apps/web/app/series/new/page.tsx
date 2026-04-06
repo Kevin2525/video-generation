@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { FormEvent, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiRequest, getToken } from '@/lib/api';
+import { IconBack, IconPlus } from '../../components/ui-icons';
 
 export default function NewSeriesPage() {
   const router = useRouter();
@@ -61,10 +62,16 @@ export default function NewSeriesPage() {
 
   return (
     <main className="page">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h1 className="title">新建视频系列</h1>
+      <div className="card glass-card header-row" style={{ marginBottom: 12 }}>
+        <div>
+          <h1 className="title hero-title">新建视频系列</h1>
+          <p className="muted">用角色与风格框架初始化一个可持续创作的系列模板。</p>
+        </div>
         <Link href="/series" className="btn btn-ghost">
-          返回列表
+          <span className="btn-content">
+            <IconBack size={15} />
+            返回列表
+          </span>
         </Link>
       </div>
       <form className="card grid" onSubmit={onSubmit}>
@@ -105,9 +112,12 @@ export default function NewSeriesPage() {
           onChange={(e) => setReferenceAssetIds(e.target.value)}
         />
         <button className="btn btn-primary" type="submit" disabled={loading}>
-          {loading ? '创建中...' : '确认创建并进入系列'}
+          <span className="btn-content">
+            <IconPlus size={15} />
+            {loading ? '创建中...' : '确认创建并进入系列'}
+          </span>
         </button>
-        {error ? <p style={{ color: '#b42318', margin: 0 }}>{error}</p> : null}
+        {error ? <p style={{ color: 'var(--danger)', margin: 0 }}>{error}</p> : null}
       </form>
     </main>
   );

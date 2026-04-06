@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import { ShellFrame } from './components/shell-frame';
 
 export const metadata: Metadata = {
   title: '视频生成系统',
@@ -13,7 +14,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-CN">
-      <body>{children}</body>
+      <body>
+        <ShellFrame>{children}</ShellFrame>
+      </body>
     </html>
   );
 }
