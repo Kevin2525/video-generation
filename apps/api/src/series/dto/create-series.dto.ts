@@ -1,4 +1,6 @@
-import { IsArray, IsOptional, IsString } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsArray, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { SeriesCharacterInputDto } from './series-character-input.dto';
 
 export class CreateSeriesDto {
   @IsString()
@@ -11,8 +13,9 @@ export class CreateSeriesDto {
   @IsString()
   style!: string;
 
+  @IsOptional()
   @IsString()
-  characterProfile!: string;
+  characterProfile?: string;
 
   @IsOptional()
   @IsString()
@@ -21,4 +24,10 @@ export class CreateSeriesDto {
   @IsOptional()
   @IsArray()
   referenceAssetIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SeriesCharacterInputDto)
+  characters?: SeriesCharacterInputDto[];
 }

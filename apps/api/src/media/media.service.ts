@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MediaType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -9,6 +9,8 @@ import { RegisterMediaDto } from './dto/register-media.dto';
 import { randomUUID } from 'crypto';
 import { createReadStream } from 'fs';
 import { basename } from 'path';
+import { UploadMediaDto } from './dto/upload-media.dto';
+import axios from 'axios';
 
 @Injectable()
 export class MediaService {
@@ -28,8 +30,8 @@ export class MediaService {
       endpoint: this.endpoint,
       forcePathStyle: true,
       credentials: {
-        accessKeyId: this.configService.get<string>('S3_ACCESS_KEY', 'minioadmin'),
-        secretAccessKey: this.configService.get<string>('S3_SECRET_KEY', 'minioadmin'),
+        accessKeyId: this.configService.getOrThrow<string>('S3_ACCESS_KEY'),
+        secretAccessKey: this.configService.getOrThrow<string>('S3_SECRET_KEY'),
       },
     });
   }
@@ -116,10 +118,14 @@ export class MediaService {
   }
 
   async createExternalMedia(url: string, mediaType: MediaType, mimeType: string, provider: string) {
+    const normalizedUrl = url.trim();
+    if (this.shouldMirrorExternal(normalizedUrl)) {
+      return this.mirrorExternalMedia(normalizedUrl, mediaType, mimeType, provider);
+    }
     return this.prisma.mediaAsset.create({
       data: {
         bucket: 'external',
-        objectKey: url,
+        objectKey: normalizedUrl,
         mediaType,
         mimeType,
         provider,
@@ -154,5 +160,122 @@ export class MediaService {
         provider,
       },
     });
+  }
+
+  async uploadFromBuffer(
+    file: {
+      originalname: string;
+      mimetype: string;
+      buffer: Buffer;
+      size?: number;
+    },
+    dto: UploadMediaDto,
+    provider = 'upload',
+  ) {
+    const folder = dto.folder ?? dto.mediaType.toLowerCase();
+    const safeName = basename(file.originalname || 'file.bin').replace(/[^\w.\-]+/g, '-');
+    const objectKey = `${folder}/${randomUUID()}-${safeName}`;
+
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: objectKey,
+        Body: file.buffer,
+        ContentType: file.mimetype || 'application/octet-stream',
+      }),
+    );
+
+    const media = await this.prisma.mediaAsset.create({
+      data: {
+        bucket: this.bucket,
+        objectKey,
+        mediaType: dto.mediaType,
+        mimeType: file.mimetype || 'application/octet-stream',
+        sizeBytes: file.size,
+        provider,
+      },
+    });
+
+    const preview = await this.getPresignedReadUrl(media.id);
+    return {
+      ...media,
+      previewUrl: preview.url,
+    };
+  }
+
+  private shouldMirrorExternal(url: string) {
+    return url.length > 180 || url.startsWith('data:');
+  }
+
+  private async mirrorExternalMedia(
+    url: string,
+    mediaType: MediaType,
+    mimeType: string,
+    provider: string,
+  ) {
+    const downloaded = await this.downloadExternalAsBuffer(url, mimeType);
+    const ext = this.extensionFromMime(downloaded.mimeType, mediaType);
+    const objectKey = `external/${randomUUID()}.${ext}`;
+
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: objectKey,
+        Body: downloaded.buffer,
+        ContentType: downloaded.mimeType,
+      }),
+    );
+
+    return this.prisma.mediaAsset.create({
+      data: {
+        bucket: this.bucket,
+        objectKey,
+        mediaType,
+        mimeType: downloaded.mimeType,
+        sizeBytes: downloaded.buffer.length,
+        provider,
+      },
+    });
+  }
+
+  private async downloadExternalAsBuffer(url: string, fallbackMimeType: string) {
+    if (url.startsWith('data:')) {
+      const match = url.match(/^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.+)$/i);
+      if (!match) {
+        throw new InternalServerErrorException('Unsupported data URL format');
+      }
+      const mimeType = match[1] || fallbackMimeType || 'application/octet-stream';
+      return {
+        buffer: Buffer.from(match[2], 'base64'),
+        mimeType,
+      };
+    }
+
+    const response = await axios.get<ArrayBuffer>(url, {
+      responseType: 'arraybuffer',
+      timeout: 30000,
+    });
+    const headerMime =
+      (typeof response.headers?.['content-type'] === 'string' ? response.headers['content-type'] : undefined) ||
+      fallbackMimeType ||
+      'application/octet-stream';
+
+    return {
+      buffer: Buffer.from(response.data),
+      mimeType: headerMime.split(';')[0].trim(),
+    };
+  }
+
+  private extensionFromMime(mimeType: string, mediaType: MediaType) {
+    if (mimeType.includes('png')) return 'png';
+    if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return 'jpg';
+    if (mimeType.includes('webp')) return 'webp';
+    if (mimeType.includes('gif')) return 'gif';
+    if (mimeType.includes('mp4')) return 'mp4';
+    if (mimeType.includes('mpeg')) return 'mp3';
+    if (mediaType === MediaType.IMAGE) return 'png';
+    if (mediaType === MediaType.VIDEO) return 'mp4';
+    if (mediaType === MediaType.AUDIO) return 'mp3';
+    return 'bin';
   }
 }

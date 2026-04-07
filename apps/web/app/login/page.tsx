@@ -7,8 +7,8 @@ import { IconLogin } from '../components/ui-icons';
 
 export default function LoginPage() {
   const router = useRouter();
-  const [email, setEmail] = useState('admin@video.local');
-  const [password, setPassword] = useState('Admin@123456');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -35,7 +35,7 @@ export default function LoginPage() {
       <form className="card glass-card" style={{ width: '100%', maxWidth: 460 }} onSubmit={onSubmit}>
         <h1 className="title hero-title">视频生成系统登录</h1>
         <p className="muted" style={{ marginTop: 0 }}>
-          AI Studio Console · 默认管理员账户已在种子脚本中创建。
+          AI Studio Console · 管理员账户由安全种子配置创建。
         </p>
         <div className="grid">
           <input className="input" value={email} onChange={(e) => setEmail(e.target.value)} />

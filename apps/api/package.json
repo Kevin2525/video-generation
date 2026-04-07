@@ -8,8 +8,9 @@
     "start": "node dist/main.js",
     "lint": "echo 'lint skipped'",
     "format": "prettier --write \"src/**/*.ts\" \"prisma/**/*.prisma\"",
+    "secrets:encrypt": "ts-node scripts/encrypt-secret.ts",
     "prisma:generate": "prisma generate",
-    "prisma:push": "prisma db push",
+    "prisma:push": "ts-node scripts/run-prisma.ts db push",
     "prisma:seed": "ts-node prisma/seed.ts"
   },
   "dependencies": {
@@ -41,6 +42,7 @@
     "@nestjs/testing": "^11.1.6",
     "@types/bcryptjs": "^2.4.6",
     "@types/express": "^5.0.1",
+    "@types/multer": "^2.1.0",
     "@types/node": "^22.15.3",
     "@types/passport-jwt": "^4.0.1",
     "prettier": "^3.5.3",

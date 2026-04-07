@@ -5,8 +5,8 @@ services:
     image: mysql:8.4
     container_name: video-gen-mysql
     environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: video_generation
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
     ports:
       - '3306:3306'
     volumes:
@@ -24,8 +24,8 @@ services:
     image: minio/minio:latest
     container_name: video-gen-minio
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     command: server /data --console-address ":9001"
     ports:
       - '9000:9000'
@@ -37,11 +37,15 @@ services:
     image: minio/mc:latest
     depends_on:
       - minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${S3_BUCKET}
     entrypoint: >
       /bin/sh -c "
-      until /usr/bin/mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 1; done;
-      /usr/bin/mc mb --ignore-existing local/video-assets;
-      /usr/bin/mc anonymous set download local/video-assets;
+      until /usr/bin/mc alias set local http://minio:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD; do sleep 1; done;
+      /usr/bin/mc mb --ignore-existing local/$S3_BUCKET;
+      /usr/bin/mc anonymous set download local/$S3_BUCKET;
       exit 0;
       "
 

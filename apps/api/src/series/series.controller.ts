@@ -5,6 +5,8 @@ import { RoleCode } from '../common/enums/role.enum';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { CreateSeriesDto } from './dto/create-series.dto';
+import { GenerateCharacterImageDto } from './dto/generate-character-image.dto';
+import { GenerateSeriesFrameworkDto } from './dto/generate-series-framework.dto';
 import { ListSeriesDto } from './dto/list-series.dto';
 import { SeriesService } from './series.service';
 
@@ -17,6 +19,16 @@ export class SeriesController {
   @Post()
   create(@CurrentUser('sub') userId: string, @Body() dto: CreateSeriesDto) {
     return this.seriesService.create(userId, dto);
+  }
+
+  @Post('characters/generate-image')
+  generateCharacterImage(@CurrentUser('sub') userId: string, @Body() dto: GenerateCharacterImageDto) {
+    return this.seriesService.generateCharacterImage(userId, dto);
+  }
+
+  @Post('framework/generate')
+  generateFramework(@CurrentUser('sub') userId: string, @Body() dto: GenerateSeriesFrameworkDto) {
+    return this.seriesService.generateFramework(userId, dto);
   }
 
   @Get()

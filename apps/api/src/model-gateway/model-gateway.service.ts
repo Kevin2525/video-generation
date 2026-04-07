@@ -1,9 +1,15 @@
 import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
+import { spawn } from 'child_process';
+import { homedir } from 'os';
+import { join } from 'path';
 import {
   AsrInput,
   GenerateImageInput,
+  GenerateImageResult,
+  GenerateSeriesFrameworkInput,
+  GenerateSeriesFrameworkResult,
   GenerateVideoInput,
   RewriteScriptInput,
   TtsInput,
@@ -12,6 +18,8 @@ import {
 @Injectable()
 export class ModelGatewayService {
   private readonly logger = new Logger(ModelGatewayService.name);
+  private infshLoginChecked = false;
+  private infshUnavailable = false;
 
   constructor(private readonly configService: ConfigService) {}
 
@@ -65,6 +73,66 @@ export class ModelGatewayService {
     }
   }
 
+  async generateSeriesFramework(
+    input: GenerateSeriesFrameworkInput,
+  ): Promise<GenerateSeriesFrameworkResult> {
+    const endpoint = this.configService.get<string>('DOUBAO_TEXT_ENDPOINT');
+    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    if (!endpoint || !apiKey) {
+      const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
+        (key) => !this.configService.get<string>(key),
+      );
+      throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
+    }
+
+    const prompt = [
+      '你是短视频系列策划助手。',
+      '根据用户关键词，生成“视频风格”和“系列描述”。',
+      '输出要求：只输出 JSON，不要输出额外文字。',
+      'JSON Schema: {"style":"...","description":"..."}',
+      'style 要求：20-60字，偏视觉与节奏描述。',
+      'description 要求：50-140字，描述系列主题、角色关系和内容方向。',
+      `关键词: ${input.keywords.join('、')}`,
+      input.title ? `系列标题: ${input.title}` : '',
+      input.characterHints ? `角色线索: ${input.characterHints}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const response = this.isEndpointId(endpoint)
+        ? await this.callDoubaoByEndpointId(endpoint, apiKey, prompt)
+        : await axios.post(
+            endpoint,
+            { prompt },
+            {
+              headers: { Authorization: `Bearer ${apiKey}` },
+              timeout: this.modelHttpTimeoutMs(),
+            },
+          );
+
+      const text = this.pickText(response.data);
+      if (!text) {
+        throw new Error('Doubao text response missing content');
+      }
+
+      const parsed = this.parseSeriesFrameworkText(text);
+      if (!parsed.style || !parsed.description) {
+        throw new Error('Doubao framework response missing style or description');
+      }
+
+      return {
+        style: parsed.style,
+        description: parsed.description,
+        provider: 'doubao',
+        raw: response.data,
+      };
+    } catch (error) {
+      const message = this.formatProviderError(error);
+      throw new InternalServerErrorException(`Doubao framework generation failed: ${message}`);
+    }
+  }
+
   validateScriptGenerationConfig() {
     const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
       (key) => !this.configService.get<string>(key),
@@ -74,12 +142,35 @@ export class ModelGatewayService {
     }
   }
 
-  async generateImage(input: GenerateImageInput) {
+  async generateImage(input: GenerateImageInput): Promise<GenerateImageResult> {
+    const imageProvider = (input.provider ?? this.configService.get<string>('IMAGE_PROVIDER') ?? 'doubao').toLowerCase();
+    const strictProvider = input.strictProvider === true;
+
+    if (imageProvider === 'infsh') {
+      const infshResult = await this.tryGenerateImageWithInfsh(input);
+      if (infshResult) {
+        return infshResult;
+      }
+      if (strictProvider) {
+        throw new InternalServerErrorException('Infsh image generation failed');
+      }
+    }
+
     const endpoint = this.configService.get<string>('DOUBAO_IMAGE_ENDPOINT');
-    const apiKey = this.required('DOUBAO_API_KEY');
-    if (!endpoint) {
-      this.logger.warn('DOUBAO_IMAGE_ENDPOINT missing, using placeholder image fallback');
-      return { imageUrl: this.buildPlaceholderImageUrl(input.prompt), raw: { fallback: true } };
+    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    if (!endpoint || !apiKey) {
+      if (strictProvider) {
+        const missing = ['DOUBAO_API_KEY', 'DOUBAO_IMAGE_ENDPOINT'].filter(
+          (key) => !this.configService.get<string>(key),
+        );
+        throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
+      }
+      this.logger.warn('DOUBAO_IMAGE_ENDPOINT or DOUBAO_API_KEY missing, using placeholder image fallback');
+      return {
+        imageUrl: this.buildPlaceholderImageUrl(input.prompt),
+        raw: { fallback: true, provider: 'fallback' },
+        provider: 'fallback',
+      };
     }
 
     try {
@@ -102,11 +193,23 @@ export class ModelGatewayService {
         throw new Error('Doubao image response missing image url');
       }
 
-      return { imageUrl, raw: response.data };
+      return { imageUrl, raw: { ...((response.data as object) ?? {}), provider: 'doubao' }, provider: 'doubao' };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = this.formatProviderError(error);
+      if (strictProvider) {
+        if (message.includes('image generation is only supported by certain models')) {
+          throw new InternalServerErrorException(
+            'Doubao image generation failed: DOUBAO_IMAGE_ENDPOINT 不是图像模型 Endpoint，请切换为豆包文生图模型的 Endpoint ID',
+          );
+        }
+        throw new InternalServerErrorException(`Doubao image generation failed: ${message}`);
+      }
       this.logger.warn(`Doubao image generation failed, using placeholder fallback: ${message}`);
-      return { imageUrl: this.buildPlaceholderImageUrl(input.prompt), raw: { fallback: true, message } };
+      return {
+        imageUrl: this.buildPlaceholderImageUrl(input.prompt),
+        raw: { fallback: true, message, provider: 'fallback' },
+        provider: 'fallback',
+      };
     }
   }
 
@@ -123,18 +226,27 @@ export class ModelGatewayService {
     }
 
     try {
-      const response = await axios.post(
-        endpoint,
-        {
-          prompt: input.prompt,
-          imageUrl: input.imageUrl,
-          durationSec: input.durationSec ?? 4,
-        },
-        {
-          headers: { Authorization: `Bearer ${apiKey}` },
-          timeout: this.modelHttpTimeoutMs(),
-        },
-      );
+      const response =
+        !isSeedDance && this.isEndpointId(endpoint)
+          ? await this.callDoubaoVideoByEndpointId(
+              endpoint,
+              apiKey,
+              input.prompt,
+              input.imageUrl,
+              input.durationSec ?? 4,
+            )
+          : await axios.post(
+              endpoint,
+              {
+                prompt: input.prompt,
+                imageUrl: input.imageUrl,
+                durationSec: input.durationSec ?? 4,
+              },
+              {
+                headers: { Authorization: `Bearer ${apiKey}` },
+                timeout: this.modelHttpTimeoutMs(),
+              },
+            );
 
       const videoUrl = this.pickUrl(response.data, ['videoUrl', 'video_url', 'url']);
       if (!videoUrl) {
@@ -245,6 +357,204 @@ export class ModelGatewayService {
     );
   }
 
+  private async callDoubaoVideoByEndpointId(
+    endpointId: string,
+    apiKey: string,
+    prompt: string,
+    imageUrl?: string,
+    durationSec = 4,
+  ) {
+    const baseUrl =
+      this.configService.get<string>('DOUBAO_VIDEO_BASE_URL') ??
+      'https://ark.cn-beijing.volces.com/api/v3/videos/generations';
+    return axios.post(
+      baseUrl,
+      {
+        model: endpointId,
+        prompt,
+        image: imageUrl,
+        duration: durationSec,
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: this.modelHttpTimeoutMs(),
+      },
+    );
+  }
+
+  private async tryGenerateImageWithInfsh(input: GenerateImageInput): Promise<GenerateImageResult | null> {
+    if (this.infshUnavailable) {
+      return null;
+    }
+    const enabledRaw = this.configService.get<string>('INFSH_IMAGE_ENABLED');
+    if (enabledRaw && ['0', 'false', 'off'].includes(enabledRaw.trim().toLowerCase())) {
+      return null;
+    }
+
+    const infshBin = this.configService.get<string>('INFSH_BIN') ?? join(homedir(), '.local/bin/infsh');
+    const imageApp = this.configService.get<string>('INFSH_IMAGE_APP') ?? 'pruna/p-image';
+    const imageEditApp = this.configService.get<string>('INFSH_IMAGE_EDIT_APP');
+    const appId = input.referenceImageUrl && imageEditApp ? imageEditApp : imageApp;
+    const aspectRatio = this.configService.get<string>('INFSH_IMAGE_ASPECT');
+    const payload: Record<string, unknown> = { prompt: input.prompt };
+    if (input.referenceImageUrl && imageEditApp) {
+      payload.image_url = input.referenceImageUrl;
+    }
+    if (aspectRatio) {
+      payload.aspect_ratio = aspectRatio;
+    }
+
+    try {
+      await this.ensureInfshLogin(infshBin);
+      const result = await this.execCommand(infshBin, ['app', 'run', appId, '--json', '--input', JSON.stringify(payload)]);
+      const imageUrl = this.findFirstImageUrl(result.stdout);
+      if (!imageUrl) {
+        this.logger.warn(`infsh image app returned no image url: ${result.stdout.slice(0, 400)}`);
+        return null;
+      }
+
+      return {
+        imageUrl,
+        raw: {
+          provider: 'infsh',
+          appId,
+          payload,
+          result: this.parseJsonLoose(result.stdout) ?? result.stdout,
+        },
+        provider: 'infsh',
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`infsh image generation unavailable, fallback to doubao/placeholder: ${message}`);
+      this.infshUnavailable = true;
+      return null;
+    }
+  }
+
+  private async ensureInfshLogin(infshBin: string) {
+    if (this.infshLoginChecked) return;
+
+    const meResult = await this.execCommand(infshBin, ['me'], true);
+    if (meResult.code === 0) {
+      this.infshLoginChecked = true;
+      return;
+    }
+
+    const apiKey =
+      this.configService.get<string>('INFSH_API_KEY') ?? this.configService.get<string>('INFERENCE_API_KEY');
+    if (!apiKey) {
+      throw new Error('INFSH_API_KEY is missing and infsh is not logged in');
+    }
+
+    const loginResult = await this.execCommand(infshBin, ['login', '--key', apiKey], true);
+    if (loginResult.code !== 0) {
+      throw new Error(loginResult.stderr || loginResult.stdout || 'infsh login failed');
+    }
+
+    this.infshLoginChecked = true;
+  }
+
+  private parseJsonLoose(raw: string): unknown | null {
+    const text = raw.trim();
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      const firstBrace = text.indexOf('{');
+      const lastBrace = text.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        try {
+          return JSON.parse(text.slice(firstBrace, lastBrace + 1));
+        } catch {
+          return null;
+        }
+      }
+      const firstBracket = text.indexOf('[');
+      const lastBracket = text.lastIndexOf(']');
+      if (firstBracket !== -1 && lastBracket > firstBracket) {
+        try {
+          return JSON.parse(text.slice(firstBracket, lastBracket + 1));
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  }
+
+  private findFirstImageUrl(rawOutput: string): string | null {
+    const parsed = this.parseJsonLoose(rawOutput);
+    const fromParsed = this.findImageUrlInValue(parsed);
+    if (fromParsed) return fromParsed;
+
+    const matches = rawOutput.match(/https?:\/\/[^\s"'`]+/g) ?? [];
+    const imageLike = matches.find((item) => /\.(png|jpe?g|webp|gif|bmp|svg)(\?|$)/i.test(item)) ?? matches[0];
+    if (!imageLike) return null;
+    return imageLike.replace(/[),.;]+$/, '');
+  }
+
+  private findImageUrlInValue(value: unknown, key = ''): string | null {
+    if (typeof value === 'string') {
+      if (!value.startsWith('http')) return null;
+      if (/(image|preview|output|artifact|file|url)/i.test(key)) {
+        return value;
+      }
+      if (/\.(png|jpe?g|webp|gif|bmp|svg)(\?|$)/i.test(value)) {
+        return value;
+      }
+      return null;
+    }
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = this.findImageUrlInValue(item, key);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      for (const [k, v] of Object.entries(record)) {
+        const found = this.findImageUrlInValue(v, k);
+        if (found) return found;
+      }
+    }
+
+    return null;
+  }
+
+  private execCommand(bin: string, args: string[], allowFailure = false) {
+    return new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      child.on('error', (error) => {
+        if (allowFailure) {
+          resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` });
+          return;
+        }
+        reject(error);
+      });
+      child.on('close', (code) => {
+        if ((code ?? -1) !== 0 && !allowFailure) {
+          reject(new Error(stderr || stdout || `${bin} ${args.join(' ')} failed with ${code}`));
+          return;
+        }
+        resolve({ code: code ?? -1, stdout, stderr });
+      });
+    });
+  }
+
   private modelHttpTimeoutMs(): number {
     const raw = this.configService.get<string>('MODEL_HTTP_TIMEOUT_MS');
     const parsed = Number(raw);
@@ -252,6 +562,21 @@ export class ModelGatewayService {
       return parsed;
     }
     return 20000;
+  }
+
+  private formatProviderError(error: unknown): string {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status;
+      const data = error.response?.data;
+      const raw =
+        typeof data === 'string'
+          ? data
+          : data && typeof data === 'object'
+            ? JSON.stringify(data)
+            : error.message;
+      return status ? `HTTP ${status}: ${raw}` : raw;
+    }
+    return error instanceof Error ? error.message : String(error);
   }
 
   private buildPlaceholderImageUrl(prompt: string): string {
@@ -322,6 +647,82 @@ export class ModelGatewayService {
       return seed.slice(0, 4);
     }
     return `要点${index + 1}`;
+  }
+
+  private parseSeriesFrameworkText(text: string): { style: string; description: string } {
+    const json = this.tryExtractJsonObject(text);
+    if (json) {
+      const style = this.pickStringField(json, ['style', 'videoStyle', '风格']);
+      const description = this.pickStringField(json, ['description', 'seriesDescription', '描述']);
+      if (style || description) {
+        return {
+          style: style ?? '',
+          description: description ?? '',
+        };
+      }
+    }
+
+    const lines = text
+      .split(/\n+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const styleLine = lines.find((line) => /^(\*{0,2})?(风格|style)\s*[:：]/i.test(line));
+    const descLine = lines.find((line) => /^(\*{0,2})?(描述|description)\s*[:：]/i.test(line));
+    if (styleLine || descLine) {
+      return {
+        style: styleLine ? styleLine.replace(/^(\*{0,2})?(风格|style)\s*[:：]\s*/i, '').trim() : '',
+        description: descLine ? descLine.replace(/^(\*{0,2})?(描述|description)\s*[:：]\s*/i, '').trim() : '',
+      };
+    }
+
+    return {
+      style: '',
+      description: '',
+    };
+  }
+
+  private pickStringField(
+    payload: Record<string, unknown>,
+    keys: string[],
+  ): string | null {
+    for (const key of keys) {
+      if (typeof payload[key] === 'string') {
+        const value = (payload[key] as string).trim();
+        if (value) return value;
+      }
+    }
+    return null;
+  }
+
+  private tryExtractJsonObject(text: string): Record<string, unknown> | null {
+    const trimmed = text.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      const firstBrace = trimmed.indexOf('{');
+      const lastBrace = trimmed.lastIndexOf('}');
+      if (firstBrace === -1 || lastBrace <= firstBrace) return null;
+      try {
+        const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  private buildLocalSeriesFramework(keywords: string[]) {
+    const cleaned = keywords.map((item) => item.trim()).filter(Boolean);
+    const main = cleaned.slice(0, 6).join('、') || '成长、治愈、行动';
+    return {
+      style: `写实电影感，节奏明快，围绕「${main}」展开的竖屏叙事风格。`,
+      description: `这是一个聚焦「${main}」的短视频系列，通过连续人物故事与真实情境，呈现可执行的方法和情绪共鸣，让观众在每一集都能获得一个具体启发。`,
+    };
   }
 
   private pickText(payload: unknown): string | null {

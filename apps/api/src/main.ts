@@ -2,8 +2,10 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { AppModule } from './app.module';
+import { bootstrapSecretsEnv } from './common/config/secrets';
 
 async function bootstrap() {
+  bootstrapSecretsEnv();
   const app = await NestFactory.create(AppModule);
   const config = app.get(ConfigService);
 

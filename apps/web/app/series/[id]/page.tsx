@@ -11,6 +11,13 @@ interface SeriesDetail {
   title: string;
   style: string;
   characterProfile: string;
+  coverPreviewUrl?: string | null;
+  characters?: {
+    id: string;
+    name: string;
+    profileText: string;
+    imagePreviewUrl?: string | null;
+  }[];
   episodes: { id: string; title: string; status: string; createdAt: string }[];
 }
 
@@ -54,7 +61,7 @@ export default function SeriesDetailPage() {
       token,
       body: JSON.stringify({ title }),
     });
-    router.push(`/episodes/${created.id}/studio`);
+    router.push(`/episodes/${created.id}/studio/script`);
   }
 
   async function copySeries() {
@@ -98,6 +105,11 @@ export default function SeriesDetailPage() {
       {series ? (
         <>
           <section className="card" style={{ marginTop: 12 }}>
+            {series.coverPreviewUrl ? (
+              <div className="series-cover-frame" style={{ maxWidth: 520 }}>
+                <img className="series-cover-image" src={series.coverPreviewUrl} alt={`${series.title} 封面`} />
+              </div>
+            ) : null}
             <p>
               <strong>视频风格：</strong>
               {series.style}
@@ -106,6 +118,23 @@ export default function SeriesDetailPage() {
               <strong>角色形象：</strong>
               {series.characterProfile}
             </p>
+            {series.characters?.length ? (
+              <div className="series-character-grid" style={{ marginTop: 12 }}>
+                {series.characters.map((item) => (
+                  <article key={item.id} className="card series-character-card">
+                    <strong>{item.name}</strong>
+                    <p className="muted" style={{ margin: 0 }}>
+                      {item.profileText}
+                    </p>
+                    {item.imagePreviewUrl ? (
+                      <div className="series-character-preview">
+                        <img src={item.imagePreviewUrl} alt={`${item.name} 角色图`} />
+                      </div>
+                    ) : null}
+                  </article>
+                ))}
+              </div>
+            ) : null}
           </section>
 
           <form className="card glass-card" style={{ marginTop: 12 }} onSubmit={createEpisode}>
@@ -130,7 +159,7 @@ export default function SeriesDetailPage() {
 
           <section className="grid" style={{ marginTop: 12 }}>
             {series.episodes.map((ep) => (
-              <Link className="card glass-card" href={`/episodes/${ep.id}/studio`} key={ep.id}>
+              <Link className="card glass-card" href={`/episodes/${ep.id}/studio/script`} key={ep.id}>
                 <h3 style={{ marginTop: 0 }}>{ep.title}</h3>
                 <div className="meta-row">
                   <span className={statusClass(ep.status)}>状态：{ep.status}</span>

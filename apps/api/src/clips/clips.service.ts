@@ -11,6 +11,8 @@ import { UpdateClipDto } from './dto/update-clip.dto';
 
 @Injectable()
 export class ClipsService {
+  private static readonly GENERATE_RETRY_TIMES = 3;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jobsService: JobsService,
@@ -35,7 +37,19 @@ export class ClipsService {
     const scene = await this.prisma.storyboardScene.findUnique({
       where: { id: sceneId },
       include: {
-        episode: { include: { series: true } },
+        episode: {
+          include: {
+            series: {
+              include: {
+                characters: {
+                  where: { isConfirmed: true },
+                  orderBy: { sortOrder: 'asc' },
+                  include: { imageAsset: true },
+                },
+              },
+            },
+          },
+        },
         keyframes: { orderBy: { version: 'desc' }, include: { media: true }, take: 1 },
         clips: true,
       },
@@ -48,20 +62,46 @@ export class ClipsService {
     }
 
     const keyframe = scene.keyframes[0];
-    const prompt =
+    const characterContext = await this.buildSeriesCharacterContext(
+      scene.episode.series.characterProfile,
+      scene.episode.series.characters,
+    );
+    const keyframeImageUrl =
+      keyframe.media.bucket === 'external'
+        ? keyframe.media.objectKey
+        : (await this.mediaService.getPresignedReadUrl(keyframe.media.id)).url;
+    const basePrompt =
       dto.prompt ??
-      `风格:${scene.episode.series.style}\n角色:${scene.episode.series.characterProfile}\n分镜:${scene.scriptText}`;
-    const generated = await this.modelGatewayService.generateVideo({
-      provider: dto.provider ?? 'doubao',
-      prompt,
-      imageUrl: keyframe.media.objectKey,
-      durationSec: dto.durationSec ?? scene.durationSec,
-    });
+      `风格:${scene.episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
+    const prompt = this.withNoTextConstraint(basePrompt);
+    let generatedVideoUrl: string | undefined;
+    const provider = dto.provider ?? 'doubao';
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= ClipsService.GENERATE_RETRY_TIMES; attempt += 1) {
+      try {
+        const result = await this.modelGatewayService.generateVideo({
+          provider,
+          prompt,
+          imageUrl: keyframeImageUrl,
+          durationSec: dto.durationSec ?? scene.durationSec,
+        });
+        if (this.isFallbackResult(result.raw)) {
+          throw new Error('Provider returned fallback clip');
+        }
+        generatedVideoUrl = result.videoUrl;
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!generatedVideoUrl) {
+      throw (lastError as Error) ?? new Error('Clip generation failed after retries');
+    }
     const asset = await this.mediaService.createExternalMedia(
-      generated.videoUrl,
+      generatedVideoUrl,
       MediaType.VIDEO,
       'video/mp4',
-      dto.provider ?? 'doubao',
+      provider,
     );
 
     const latestVersion = scene.clips.reduce((max, item) => Math.max(max, item.version), 0);
@@ -83,5 +123,71 @@ export class ClipsService {
     });
 
     return clip;
+  }
+
+  private async buildSeriesCharacterContext(
+    fallbackCharacterProfile: string,
+    characters: Array<{
+      name: string;
+      profileText: string;
+      referenceImageUrl: string | null;
+      imageAsset: { id: string; bucket: string; objectKey: string } | null;
+    }>,
+  ) {
+    const detailLines: string[] = [
+      '角色一致性约束：',
+      '- 动态视频阶段必须保持同一角色主体一致：脸型、五官、发型轮廓、年龄感与体态特征稳定。',
+      '- 服装、妆造、配饰可随场景变化，但不可导致角色身份漂移或变成另一人物。',
+      '- 保持角色身份稳定，镜头变化仅限动作和景别，不替换角色。',
+    ];
+
+    for (const character of characters) {
+      detailLines.push(`- ${character.name}：${character.profileText}`);
+      const imageUrl = await this.resolveCharacterImageUrl(character);
+      if (imageUrl) {
+        detailLines.push(`  参考图：${imageUrl}`);
+      }
+    }
+
+    if (characters.length === 0) {
+      detailLines.push(`- 角色设定：${fallbackCharacterProfile}`);
+    }
+
+    return {
+      consistencyText: detailLines.join('\n'),
+    };
+  }
+
+  private async resolveCharacterImageUrl(character: {
+    referenceImageUrl: string | null;
+    imageAsset: { id: string; bucket: string; objectKey: string } | null;
+  }) {
+    if (character.imageAsset) {
+      if (character.imageAsset.bucket === 'external') {
+        return character.imageAsset.objectKey;
+      }
+      try {
+        const signed = await this.mediaService.getPresignedReadUrl(character.imageAsset.id);
+        return signed.url;
+      } catch {
+        // ignore and fallback to referenceImageUrl
+      }
+    }
+    return character.referenceImageUrl ?? undefined;
+  }
+
+  private withNoTextConstraint(prompt: string) {
+    return [
+      prompt,
+      '画面约束：',
+      '- 生成视频中禁止出现字幕、台词文本、logo、水印、贴纸或任何可读文字。',
+      '- 禁止渲染与分镜脚本文本相关的屏幕文字内容。',
+    ].join('\n');
+  }
+
+  private isFallbackResult(raw: unknown): boolean {
+    if (!raw || typeof raw !== 'object') return false;
+    const payload = raw as Record<string, unknown>;
+    return payload.fallback === true;
   }
 }

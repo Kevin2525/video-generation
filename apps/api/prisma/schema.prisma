@@ -95,9 +95,30 @@ model VideoSeries {
   creator         User                    @relation(fields: [createdBy], references: [id], onDelete: Restrict)
   coverAsset      MediaAsset?             @relation("SeriesCover", fields: [coverAssetId], references: [id], onDelete: SetNull)
   referenceAssets SeriesReferenceAsset[]
+  characters      SeriesCharacter[]
   episodes        Episode[]
 
   @@map("video_series")
+}
+
+model SeriesCharacter {
+  id                String    @id @default(cuid())
+  seriesId          String    @map("series_id")
+  name              String
+  profileText       String    @map("profile_text") @db.Text
+  imageAssetId      String?   @map("image_asset_id")
+  referenceImageUrl String?   @map("reference_image_url") @db.Text
+  prompt            String?   @db.Text
+  isConfirmed       Boolean   @default(true) @map("is_confirmed")
+  sortOrder         Int       @default(0) @map("sort_order")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  series     VideoSeries @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+  imageAsset MediaAsset? @relation("SeriesCharacterImage", fields: [imageAssetId], references: [id], onDelete: SetNull)
+
+  @@index([seriesId, sortOrder])
+  @@map("series_characters")
 }
 
 model SeriesReferenceAsset {
@@ -231,6 +252,7 @@ model MediaAsset {
 
   seriesCovers      VideoSeries[]          @relation("SeriesCover")
   seriesReferences  SeriesReferenceAsset[]
+  seriesCharacters  SeriesCharacter[]      @relation("SeriesCharacterImage")
   keyframes         SceneKeyframe[]
   clips             SceneClip[]
   narrationFor      Composition[]          @relation("NarrationAsset")

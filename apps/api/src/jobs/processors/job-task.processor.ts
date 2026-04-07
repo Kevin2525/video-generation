@@ -16,6 +16,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 @Processor(QueueName.JobTasks)
 export class JobTaskProcessor extends WorkerHost {
   private readonly logger = new Logger(JobTaskProcessor.name);
+  private static readonly SCENE_GENERATE_RETRY_TIMES = 3;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -132,7 +133,15 @@ export class JobTaskProcessor extends WorkerHost {
     const episode = await this.prisma.episode.findUnique({
       where: { id: payload.episodeId },
       include: {
-        series: true,
+        series: {
+          include: {
+            characters: {
+              where: { isConfirmed: true },
+              orderBy: { sortOrder: 'asc' },
+              include: { imageAsset: true },
+            },
+          },
+        },
         scripts: { orderBy: { version: 'desc' }, take: 1 },
       },
     });
@@ -144,6 +153,10 @@ export class JobTaskProcessor extends WorkerHost {
     if (!scriptText) throw new InternalServerErrorException('Script text is empty');
 
     const sceneTexts = this.splitScenes(scriptText);
+    const characterContext = await this.buildSeriesCharacterContext(
+      episode.series.characterProfile,
+      episode.series.characters,
+    );
     const scenes = [];
     for (let i = 0; i < sceneTexts.length; i += 1) {
       const scene = await this.prisma.storyboardScene.upsert({
@@ -165,14 +178,39 @@ export class JobTaskProcessor extends WorkerHost {
     }
 
     for (const scene of scenes) {
-      const prompt = `风格:${episode.series.style}\n角色:${episode.series.characterProfile}\n分镜:${scene.scriptText}`;
-      const generated = await this.modelGatewayService.generateImage({ prompt });
-      const mediaAsset = await this.mediaService.createExternalMedia(
-        generated.imageUrl,
-        MediaType.IMAGE,
-        'image/png',
-        payload.provider ?? 'doubao',
-      );
+      const basePrompt = `风格:${episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
+      const prompt = this.withNoTextConstraint(basePrompt);
+      let imageUrl = '';
+      let provider = payload.provider ?? 'doubao';
+      let success = false;
+
+      for (let attempt = 1; attempt <= JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES; attempt += 1) {
+        try {
+          const generated = await this.modelGatewayService.generateImage({
+            prompt,
+            referenceImageUrl: characterContext.primaryReferenceImageUrl,
+            provider: 'doubao',
+            strictProvider: true,
+          });
+          imageUrl = generated.imageUrl;
+          provider = generated.provider ?? provider;
+          success = true;
+          break;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.logger.warn(
+            `Keyframe generation failed for scene ${scene.id}, attempt ${attempt}/${JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES}: ${message}`,
+          );
+        }
+      }
+
+      if (!success) {
+        imageUrl = this.buildFallbackImageUrl(scene.id);
+        provider = 'fallback';
+        this.logger.warn(`Scene ${scene.id} keyframe generation exhausted retries, fallback image is used`);
+      }
+
+      const mediaAsset = await this.mediaService.createExternalMedia(imageUrl, MediaType.IMAGE, 'image/png', provider);
       const latest = await this.prisma.sceneKeyframe.findFirst({
         where: { sceneId: scene.id },
         orderBy: { version: 'desc' },
@@ -204,11 +242,26 @@ export class JobTaskProcessor extends WorkerHost {
     const episode = await this.prisma.episode.findUnique({
       where: { id: payload.episodeId },
       include: {
-        series: true,
+        series: {
+          include: {
+            characters: {
+              where: { isConfirmed: true },
+              orderBy: { sortOrder: 'asc' },
+              include: { imageAsset: true },
+            },
+          },
+        },
         scenes: { orderBy: { sceneIndex: 'asc' } },
       },
     });
     if (!episode) throw new InternalServerErrorException('Episode not found');
+    const characterContext = await this.buildSeriesCharacterContext(
+      episode.series.characterProfile,
+      episode.series.characters,
+    );
+    if (episode.scenes.length === 0) {
+      throw new InternalServerErrorException('No storyboard scenes available for clip generation');
+    }
     let generatedClipCount = 0;
 
     for (const scene of episode.scenes) {
@@ -217,31 +270,50 @@ export class JobTaskProcessor extends WorkerHost {
         orderBy: { version: 'desc' },
         include: { media: true },
       });
-      if (!latestKeyframe) {
-        continue;
+
+      const keyframeUrl = latestKeyframe
+        ? latestKeyframe.media.bucket === 'external'
+          ? latestKeyframe.media.objectKey
+          : (await this.mediaService.getPresignedReadUrl(latestKeyframe.media.id)).url
+        : this.buildFallbackImageUrl(scene.id);
+      const basePrompt = `风格:${episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
+      const prompt = this.withNoTextConstraint(basePrompt);
+      const provider = payload.provider ?? 'doubao';
+
+      let generatedVideoUrl = '';
+      let generatedRaw: unknown = null;
+      let success = false;
+      for (let attempt = 1; attempt <= JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES; attempt += 1) {
+        try {
+          const generated = await this.modelGatewayService.generateVideo({
+            provider,
+            prompt,
+            imageUrl: keyframeUrl,
+            durationSec: scene.durationSec,
+          });
+          if (this.isFallbackResult(generated.raw)) {
+            throw new Error('Provider returned fallback clip');
+          }
+          generatedVideoUrl = generated.videoUrl;
+          generatedRaw = generated.raw;
+          success = true;
+          break;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.logger.warn(
+            `Clip generation failed for scene ${scene.id}, attempt ${attempt}/${JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES}: ${message}`,
+          );
+        }
       }
 
-      const keyframeUrl =
-        latestKeyframe.media.bucket === 'external'
-          ? latestKeyframe.media.objectKey
-          : (await this.mediaService.getPresignedReadUrl(latestKeyframe.media.id)).url;
-      const prompt = `风格:${episode.series.style}\n角色:${episode.series.characterProfile}\n分镜:${scene.scriptText}`;
-      const generated = await this.modelGatewayService.generateVideo({
-        provider: payload.provider ?? 'doubao',
-        prompt,
-        imageUrl: keyframeUrl,
-        durationSec: scene.durationSec,
-      });
+      const mediaAsset =
+        success && !this.isFallbackResult(generatedRaw)
+          ? await this.mediaService.createExternalMedia(generatedVideoUrl, MediaType.VIDEO, 'video/mp4', provider)
+          : await this.createFallbackClipFromImageUrl(keyframeUrl, scene.durationSec);
 
-      const isFallback = this.isFallbackResult(generated.raw);
-      const mediaAsset = isFallback
-        ? await this.createFallbackClipFromImageUrl(keyframeUrl, scene.durationSec)
-        : await this.mediaService.createExternalMedia(
-            generated.videoUrl,
-            MediaType.VIDEO,
-            'video/mp4',
-            payload.provider ?? 'doubao',
-          );
+      if (!success) {
+        this.logger.warn(`Scene ${scene.id} clip generation exhausted retries, fallback clip is used`);
+      }
       const latestClip = await this.prisma.sceneClip.findFirst({
         where: { sceneId: scene.id },
         orderBy: { version: 'desc' },
@@ -256,10 +328,6 @@ export class JobTaskProcessor extends WorkerHost {
         },
       });
       generatedClipCount += 1;
-    }
-
-    if (generatedClipCount === 0) {
-      throw new InternalServerErrorException('No keyframes available for clip generation');
     }
 
     await this.prisma.episode.update({
@@ -397,6 +465,62 @@ export class JobTaskProcessor extends WorkerHost {
     }
   }
 
+  private async buildSeriesCharacterContext(
+    fallbackCharacterProfile: string,
+    characters: Array<{
+      name: string;
+      profileText: string;
+      referenceImageUrl: string | null;
+      imageAsset: { id: string; bucket: string; objectKey: string } | null;
+    }>,
+  ) {
+    const detailLines: string[] = [
+      '角色一致性约束：',
+      '- 在同一系列所有视频中，角色主体必须一致：脸型、五官、发型轮廓、年龄感和体态稳定。',
+      '- 服装、妆造、配饰允许按分镜场景变化，但必须保持为同一角色，不得身份漂移。',
+      '- 除非分镜文案明确要求，不新增主角色，不替换既有角色。',
+    ];
+
+    let primaryReferenceImageUrl: string | undefined;
+    for (const character of characters) {
+      const imageUrl = await this.resolveCharacterImageUrl(character);
+      if (imageUrl && !primaryReferenceImageUrl) {
+        primaryReferenceImageUrl = imageUrl;
+      }
+      detailLines.push(`- ${character.name}：${character.profileText}`);
+      if (imageUrl) {
+        detailLines.push(`  参考图：${imageUrl}`);
+      }
+    }
+
+    if (characters.length === 0) {
+      detailLines.push(`- 角色设定：${fallbackCharacterProfile}`);
+    }
+
+    return {
+      consistencyText: detailLines.join('\n'),
+      primaryReferenceImageUrl,
+    };
+  }
+
+  private async resolveCharacterImageUrl(character: {
+    referenceImageUrl: string | null;
+    imageAsset: { id: string; bucket: string; objectKey: string } | null;
+  }) {
+    if (character.imageAsset) {
+      if (character.imageAsset.bucket === 'external') {
+        return character.imageAsset.objectKey;
+      }
+      try {
+        const signed = await this.mediaService.getPresignedReadUrl(character.imageAsset.id);
+        return signed.url;
+      } catch {
+        // ignore and fallback to referenceImageUrl
+      }
+    }
+    return character.referenceImageUrl ?? undefined;
+  }
+
   private splitScenes(text: string): string[] {
     const lines = text
       .split(/\n+/)
@@ -411,6 +535,20 @@ export class JobTaskProcessor extends WorkerHost {
     if (!raw || typeof raw !== 'object') return false;
     const payload = raw as Record<string, unknown>;
     return payload.fallback === true;
+  }
+
+  private withNoTextConstraint(prompt: string) {
+    return [
+      prompt,
+      '画面约束：',
+      '- 禁止出现任何字幕、文字、数字、logo、水印、贴纸与可读字符。',
+      '- 画面中不得包含与分镜文本相关的任何屏幕文字。',
+    ].join('\n');
+  }
+
+  private buildFallbackImageUrl(sceneId: string) {
+    const seed = encodeURIComponent(`scene-${sceneId}`);
+    return `https://picsum.photos/seed/${seed}/1080/1920`;
   }
 
   private async createFallbackClipFromImageUrl(imageUrl: string, durationSec = 4) {
@@ -450,6 +588,19 @@ export class JobTaskProcessor extends WorkerHost {
         MediaType.VIDEO,
         'video/mp4',
         'clips',
+        'fallback',
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        `Fallback clip synthesis failed (${message}), using external placeholder clip`,
+      );
+      const seed = Math.random().toString(36).slice(2, 10);
+      const placeholderUrl = `https://samplelib.com/lib/preview/mp4/sample-5s.mp4?seed=${seed}`;
+      return this.mediaService.createExternalMedia(
+        placeholderUrl,
+        MediaType.VIDEO,
+        'video/mp4',
         'fallback',
       );
     } finally {

@@ -12,6 +12,13 @@ interface SeriesItem {
   characterProfile: string;
   createdAt: string;
   videoCount: number;
+  coverPreviewUrl?: string | null;
+  characterCount?: number;
+  characters?: {
+    id: string;
+    name: string;
+    imagePreviewUrl?: string | null;
+  }[];
 }
 
 export default function SeriesPage() {
@@ -106,6 +113,34 @@ export default function SeriesPage() {
           <div className="series-grid">
             {rows.map((item, idx) => (
               <Link key={item.id} href={`/series/${item.id}`} className="card glass-card series-card">
+                <div className="series-cover-frame">
+                  {item.coverPreviewUrl ? (
+                    <img className="series-cover-image" src={item.coverPreviewUrl} alt={`${item.title} 封面`} />
+                  ) : (
+                    <div className="series-cover-fallback">
+                      <p className="mono" style={{ margin: 0 }}>
+                        STYLE · ROLE PREVIEW
+                      </p>
+                      <p style={{ margin: '6px 0 0' }}>{item.style.slice(0, 24)}</p>
+                    </div>
+                  )}
+                </div>
+                {item.characters?.length ? (
+                  <div className="series-role-mosaic">
+                    {item.characters.map((role, roleIdx) => (
+                      <div key={role.id} className="series-role-tile" title={role.name}>
+                        {role.imagePreviewUrl ? (
+                          <img src={role.imagePreviewUrl} alt={`${role.name} 角色缩略图`} />
+                        ) : (
+                          <span className="mono">{role.name.slice(0, 2)}</span>
+                        )}
+                        {roleIdx === 3 && (item.characterCount ?? item.characters?.length ?? 0) > 4 ? (
+                          <span className="series-role-more">+{(item.characterCount ?? 0) - 4}</span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="meta-row" style={{ marginBottom: 8 }}>
                   <span className="meta-pill mono">SERIES {String(idx + 1).padStart(2, '0')}</span>
                 </div>

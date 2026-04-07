@@ -1,9 +1,16 @@
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
-
-const prisma = new PrismaClient();
+import { bootstrapSecretsEnv } from '../src/common/config/secrets';
 
 async function main() {
+  bootstrapSecretsEnv();
+  const adminEmail = process.env.SEED_ADMIN_EMAIL;
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+  if (!adminEmail || !adminPassword) {
+    throw new Error('Missing SEED_ADMIN_EMAIL or SEED_ADMIN_PASSWORD');
+  }
+
+  const prisma = new PrismaClient();
   const adminRole = await prisma.role.upsert({
     where: { code: 'admin' },
     update: { name: 'Administrator' },
@@ -16,13 +23,13 @@ async function main() {
     create: { code: 'editor', name: 'Editor' },
   });
 
-  const passwordHash = await bcrypt.hash(process.env.SEED_ADMIN_PASSWORD ?? 'Admin@123456', 10);
+  const passwordHash = await bcrypt.hash(adminPassword, 10);
 
   const admin = await prisma.user.upsert({
-    where: { email: process.env.SEED_ADMIN_EMAIL ?? 'admin@video.local' },
+    where: { email: adminEmail },
     update: { passwordHash, displayName: 'System Admin' },
     create: {
-      email: process.env.SEED_ADMIN_EMAIL ?? 'admin@video.local',
+      email: adminEmail,
       passwordHash,
       displayName: 'System Admin',
     },
@@ -41,13 +48,12 @@ async function main() {
       roleId: adminRole.id,
     },
   });
+
+  await prisma.$disconnect();
 }
 
 main()
   .catch((error) => {
     console.error(error);
     process.exit(1);
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
   });
