@@ -56,7 +56,14 @@ export class EpisodesService {
     const episode = await this.prisma.episode.findUnique({
       where: { id: episodeId },
       include: {
-        series: true,
+        series: {
+          include: {
+            characters: {
+              orderBy: { sortOrder: 'asc' },
+              include: { imageAsset: true },
+            },
+          },
+        },
         scripts: { orderBy: { version: 'desc' } },
         scenes: {
           orderBy: { sceneIndex: 'asc' },

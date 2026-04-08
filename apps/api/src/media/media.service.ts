@@ -1,6 +1,6 @@
 import { Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { MediaType } from '@prisma/client';
+import { MediaType, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -122,15 +122,30 @@ export class MediaService {
     if (this.shouldMirrorExternal(normalizedUrl)) {
       return this.mirrorExternalMedia(normalizedUrl, mediaType, mimeType, provider);
     }
-    return this.prisma.mediaAsset.create({
-      data: {
-        bucket: 'external',
-        objectKey: normalizedUrl,
-        mediaType,
-        mimeType,
-        provider,
-      },
-    });
+    try {
+      return await this.prisma.mediaAsset.create({
+        data: {
+          bucket: 'external',
+          objectKey: normalizedUrl,
+          mediaType,
+          mimeType,
+          provider,
+        },
+      });
+    } catch (error) {
+      if (this.isUniqueConstraintError(error)) {
+        const existing = await this.prisma.mediaAsset.findFirst({
+          where: {
+            bucket: 'external',
+            objectKey: normalizedUrl,
+          },
+        });
+        if (existing) {
+          return existing;
+        }
+      }
+      throw error;
+    }
   }
 
   async uploadFileFromPath(
@@ -277,5 +292,9 @@ export class MediaService {
     if (mediaType === MediaType.VIDEO) return 'mp4';
     if (mediaType === MediaType.AUDIO) return 'mp3';
     return 'bin';
+  }
+
+  private isUniqueConstraintError(error: unknown) {
+    return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
   }
 }

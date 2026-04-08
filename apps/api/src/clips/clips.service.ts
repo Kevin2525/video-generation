@@ -1,5 +1,5 @@
 import { EpisodeStatus, JobType, MediaType } from '@prisma/client';
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { EpisodesService } from '../episodes/episodes.service';
 import { JobsService } from '../jobs/jobs.service';
@@ -12,6 +12,7 @@ import { UpdateClipDto } from './dto/update-clip.dto';
 @Injectable()
 export class ClipsService {
   private static readonly GENERATE_RETRY_TIMES = 3;
+  private readonly logger = new Logger(ClipsService.name);
 
   constructor(
     private readonly prisma: PrismaService,
@@ -70,38 +71,52 @@ export class ClipsService {
       keyframe.media.bucket === 'external'
         ? keyframe.media.objectKey
         : (await this.mediaService.getPresignedReadUrl(keyframe.media.id)).url;
-    const basePrompt =
-      dto.prompt ??
-      `风格:${scene.episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
-    const prompt = this.withNoTextConstraint(basePrompt);
+    const professionalPrompt =
+      dto.prompt?.trim() ||
+      (await this.modelGatewayService.generateVideoPrompt({
+        style: scene.episode.series.style,
+        sceneText: scene.scriptText,
+        characterConsistency: characterContext.consistencyText,
+      }));
+    const prompt = this.withNoTextConstraint(professionalPrompt);
     let generatedVideoUrl: string | undefined;
     const provider = dto.provider ?? 'doubao';
+    const providerCandidates: Array<'doubao' | 'seeddance'> =
+      provider === 'doubao' ? ['doubao', 'seeddance'] : ['seeddance', 'doubao'];
+    let usedProvider: 'doubao' | 'seeddance' = provider;
     let lastError: unknown;
     for (let attempt = 1; attempt <= ClipsService.GENERATE_RETRY_TIMES; attempt += 1) {
       try {
+        const currentProvider = providerCandidates[(attempt - 1) % providerCandidates.length];
         const result = await this.modelGatewayService.generateVideo({
-          provider,
+          provider: currentProvider,
           prompt,
           imageUrl: keyframeImageUrl,
           durationSec: dto.durationSec ?? scene.durationSec,
+          width: 1080,
+          height: 1920,
         });
         if (this.isFallbackResult(result.raw)) {
           throw new Error('Provider returned fallback clip');
         }
         generatedVideoUrl = result.videoUrl;
+        usedProvider = currentProvider;
         break;
       } catch (error) {
         lastError = error;
       }
     }
     if (!generatedVideoUrl) {
-      throw (lastError as Error) ?? new Error('Clip generation failed after retries');
+      const reason = lastError instanceof Error ? lastError.message : String(lastError);
+      throw new InternalServerErrorException(
+        `Clip regenerate failed after ${ClipsService.GENERATE_RETRY_TIMES} attempts: ${reason}`,
+      );
     }
     const asset = await this.mediaService.createExternalMedia(
       generatedVideoUrl,
       MediaType.VIDEO,
       'video/mp4',
-      provider,
+      usedProvider,
     );
 
     const latestVersion = scene.clips.reduce((max, item) => Math.max(max, item.version), 0);
@@ -162,13 +177,24 @@ export class ClipsService {
     referenceImageUrl: string | null;
     imageAsset: { id: string; bucket: string; objectKey: string } | null;
   }) {
+    const preferredReference = this.pickModelReachableUrl(character.referenceImageUrl);
+    if (preferredReference) {
+      return preferredReference;
+    }
+
     if (character.imageAsset) {
       if (character.imageAsset.bucket === 'external') {
-        return character.imageAsset.objectKey;
+        const externalObjectUrl = this.pickModelReachableUrl(character.imageAsset.objectKey);
+        if (externalObjectUrl) {
+          return externalObjectUrl;
+        }
       }
       try {
         const signed = await this.mediaService.getPresignedReadUrl(character.imageAsset.id);
-        return signed.url;
+        const signedUrl = this.pickModelReachableUrl(signed.url);
+        if (signedUrl) {
+          return signedUrl;
+        }
       } catch {
         // ignore and fallback to referenceImageUrl
       }
@@ -180,6 +206,8 @@ export class ClipsService {
     return [
       prompt,
       '画面约束：',
+      '- 角色主体必须与参考图保持同一身份：五官比例、脸型轮廓、发际线与发型特征保持稳定。',
+      '- 允许服装与妆造按分镜变化，但不得改变人物身份或变成另一张脸。',
       '- 生成视频中禁止出现字幕、台词文本、logo、水印、贴纸或任何可读文字。',
       '- 禁止渲染与分镜脚本文本相关的屏幕文字内容。',
     ].join('\n');
@@ -189,5 +217,31 @@ export class ClipsService {
     if (!raw || typeof raw !== 'object') return false;
     const payload = raw as Record<string, unknown>;
     return payload.fallback === true;
+  }
+
+  private pickModelReachableUrl(raw?: string | null) {
+    const value = raw?.trim();
+    if (!value) return null;
+    if (!this.isModelReachableHttpUrl(value)) return null;
+    return value;
+  }
+
+  private isModelReachableHttpUrl(value: string) {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      return false;
+    }
+
+    if (!['http:', 'https:'].includes(url.protocol)) return false;
+    const hostname = url.hostname.toLowerCase();
+    if (!hostname) return false;
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return false;
+    if (hostname.endsWith('.local')) return false;
+    if (/^10\./.test(hostname)) return false;
+    if (/^192\.168\./.test(hostname)) return false;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)) return false;
+    return true;
   }
 }

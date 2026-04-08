@@ -15,42 +15,58 @@ function navClass(pathname: string, target: string) {
 export function ShellFrame({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const isLogin = pathname === '/login';
+  const useHomeLayout = pathname.startsWith('/series') || pathname.startsWith('/episodes');
 
   if (isLogin) {
     return <>{children}</>;
   }
 
   return (
-    <div className="app-shell">
-      <aside className="side-rail">
-        <Link href="/series" className="brand">
+    <div className={`app-shell ${useHomeLayout ? 'app-shell-home' : ''}`}>
+      <a className="skip-link" href="#main-content">
+        跳到主要内容
+      </a>
+      {useHomeLayout ? (
+        <Link href="/series" className="brand home-logo-fixed">
           <span className="brand-mark" aria-hidden="true" />
           <span>
             <strong>Video Gen Studio</strong>
           </span>
         </Link>
-
-        <nav className="topnav side-nav" aria-label="主导航">
-          <Link href="/series" className={navClass(pathname, '/series')}>
-            <IconSeries size={15} />
-            系列列表
+      ) : (
+        <aside className="side-rail">
+          <Link href="/series" className="brand">
+            <span className="brand-mark" aria-hidden="true" />
+            <span>
+              <strong>Video Gen Studio</strong>
+            </span>
           </Link>
-          <Link href="/series/new" className={navClass(pathname, '/series/new')}>
-            <IconPlus size={15} />
-            新建系列
-          </Link>
-        </nav>
 
-        <div className="rail-tip card">
-          <p className="mono muted" style={{ margin: 0 }}>
-            AI STUDIO MODE
-          </p>
-          <p style={{ margin: '6px 0 0' }}>以系列为中心，统一脚本与分镜资产复用。</p>
-        </div>
-      </aside>
+          <nav className="topnav side-nav" aria-label="主导航">
+            <Link href="/series" className={navClass(pathname, '/series')}>
+              <IconSeries size={15} />
+              系列列表
+            </Link>
+            <Link href="/series/new" className={navClass(pathname, '/series/new')}>
+              <IconPlus size={15} />
+              新建系列
+            </Link>
+          </nav>
+
+          <div className="rail-tip card">
+            <p className="mono muted" style={{ margin: 0 }}>
+              AI STUDIO MODE
+            </p>
+            <p style={{ margin: '6px 0 0' }}>以系列为中心，统一脚本与分镜资产复用。</p>
+          </div>
+        </aside>
+      )}
 
       <div className="workspace-shell">
-        <header className="topbar">
+        <main id="main-content" className="workspace-body" tabIndex={-1}>
+          {children}
+        </main>
+        <footer className="topbar" aria-label="系统状态栏">
           <div className="topbar-inner">
             <div className="meta-row">
               <span className="meta-pill">
@@ -67,8 +83,7 @@ export function ShellFrame({ children }: { children: ReactNode }) {
               ONLINE
             </div>
           </div>
-        </header>
-        <div className="workspace-body">{children}</div>
+        </footer>
       </div>
     </div>
   );

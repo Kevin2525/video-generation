@@ -1,5 +1,5 @@
 import { Processor, WorkerHost, InjectQueue } from '@nestjs/bullmq';
-import { InternalServerErrorException, Logger } from '@nestjs/common';
+import { BadRequestException, InternalServerErrorException, Logger } from '@nestjs/common';
 import { EpisodeStatus, JobStatus, JobTask, JobType, MediaType, Prisma } from '@prisma/client';
 import { Queue, Job } from 'bullmq';
 import { spawn } from 'child_process';
@@ -17,6 +17,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 export class JobTaskProcessor extends WorkerHost {
   private readonly logger = new Logger(JobTaskProcessor.name);
   private static readonly SCENE_GENERATE_RETRY_TIMES = 3;
+  private static readonly LEGACY_STYLE_PHRASE =
+    '温暖低饱和色调，快剪日常碎片+慢镜头感悟时刻，bgm轻柔转励志，节奏张弛有度';
 
   constructor(
     private readonly prisma: PrismaService,
@@ -129,6 +131,7 @@ export class JobTaskProcessor extends WorkerHost {
     const payload = task.payload as {
       episodeId: string;
       provider?: string;
+      selectedCharacterIds?: string[];
     };
     const episode = await this.prisma.episode.findUnique({
       where: { id: payload.episodeId },
@@ -136,7 +139,6 @@ export class JobTaskProcessor extends WorkerHost {
         series: {
           include: {
             characters: {
-              where: { isConfirmed: true },
               orderBy: { sortOrder: 'asc' },
               include: { imageAsset: true },
             },
@@ -153,10 +155,15 @@ export class JobTaskProcessor extends WorkerHost {
     if (!scriptText) throw new InternalServerErrorException('Script text is empty');
 
     const sceneTexts = this.splitScenes(scriptText);
+    const requestedCharacters = this.pickRequestedCharacters(episode.series.characters, payload.selectedCharacterIds);
     const characterContext = await this.buildSeriesCharacterContext(
       episode.series.characterProfile,
-      episode.series.characters,
+      requestedCharacters,
     );
+    const generationCharacters = this.pickCharactersForGeneration(requestedCharacters);
+    if (generationCharacters.length > 0 && !characterContext.primaryReferenceImageUrl) {
+      throw new BadRequestException('未找到可用角色参考图，请先在系列中确认角色图像后再生成关键帧');
+    }
     const scenes = [];
     for (let i = 0; i < sceneTexts.length; i += 1) {
       const scene = await this.prisma.storyboardScene.upsert({
@@ -177,23 +184,42 @@ export class JobTaskProcessor extends WorkerHost {
       scenes.push(scene);
     }
 
+    const primaryReferenceImageUrl = characterContext.primaryReferenceImageUrl;
+    let lastSuccessfulGeneratedUrl: string | undefined;
     for (const scene of scenes) {
-      const basePrompt = `风格:${episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
+      const basePrompt = this.buildKeyframePrompt(
+        episode.series.style,
+        scene.scriptText,
+        scene.sceneIndex,
+        sceneTexts.length,
+      );
       const prompt = this.withNoTextConstraint(basePrompt);
       let imageUrl = '';
       let provider = payload.provider ?? 'doubao';
       let success = false;
 
       for (let attempt = 1; attempt <= JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES; attempt += 1) {
+        const referenceImageUrlForAttempt =
+          attempt < JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES
+            ? primaryReferenceImageUrl
+            : lastSuccessfulGeneratedUrl ?? primaryReferenceImageUrl;
+        const attemptPrompt =
+          attempt === JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES
+            ? this.withHardIdentityConstraint(prompt)
+            : prompt;
         try {
           const generated = await this.modelGatewayService.generateImage({
-            prompt,
-            referenceImageUrl: characterContext.primaryReferenceImageUrl,
+            prompt: attemptPrompt,
+            referenceImageUrl: referenceImageUrlForAttempt,
             provider: 'doubao',
             strictProvider: true,
           });
           imageUrl = generated.imageUrl;
           provider = generated.provider ?? provider;
+          const reachableGeneratedUrl = this.pickModelReachableUrl(generated.imageUrl);
+          if (reachableGeneratedUrl) {
+            lastSuccessfulGeneratedUrl = reachableGeneratedUrl;
+          }
           success = true;
           break;
         } catch (error) {
@@ -205,9 +231,17 @@ export class JobTaskProcessor extends WorkerHost {
       }
 
       if (!success) {
-        imageUrl = this.buildFallbackImageUrl(scene.id);
-        provider = 'fallback';
-        this.logger.warn(`Scene ${scene.id} keyframe generation exhausted retries, fallback image is used`);
+        if (lastSuccessfulGeneratedUrl) {
+          imageUrl = lastSuccessfulGeneratedUrl;
+          provider = 'fallback-continuity';
+          this.logger.warn(
+            `Scene ${scene.id} keyframe generation exhausted retries, fallback to last successful keyframe`,
+          );
+        } else {
+          imageUrl = this.buildFallbackImageUrl(scene.id);
+          provider = 'fallback';
+          this.logger.warn(`Scene ${scene.id} keyframe generation exhausted retries, random fallback image is used`);
+        }
       }
 
       const mediaAsset = await this.mediaService.createExternalMedia(imageUrl, MediaType.IMAGE, 'image/png', provider);
@@ -245,7 +279,6 @@ export class JobTaskProcessor extends WorkerHost {
         series: {
           include: {
             characters: {
-              where: { isConfirmed: true },
               orderBy: { sortOrder: 'asc' },
               include: { imageAsset: true },
             },
@@ -276,26 +309,35 @@ export class JobTaskProcessor extends WorkerHost {
           ? latestKeyframe.media.objectKey
           : (await this.mediaService.getPresignedReadUrl(latestKeyframe.media.id)).url
         : this.buildFallbackImageUrl(scene.id);
-      const basePrompt = `风格:${episode.series.style}\n${characterContext.consistencyText}\n分镜:${scene.scriptText}`;
-      const prompt = this.withNoTextConstraint(basePrompt);
+      const professionalPrompt = await this.modelGatewayService.generateVideoPrompt({
+        style: episode.series.style,
+        sceneText: scene.scriptText,
+        characterConsistency: characterContext.consistencyText,
+      });
+      const prompt = this.withNoTextConstraint(professionalPrompt);
       const provider = payload.provider ?? 'doubao';
+      const providerCandidates: Array<'doubao' | 'seeddance'> =
+        provider === 'doubao' ? ['doubao', 'seeddance'] : ['seeddance', 'doubao'];
 
       let generatedVideoUrl = '';
-      let generatedRaw: unknown = null;
+      let usedProvider: 'doubao' | 'seeddance' = provider;
       let success = false;
       for (let attempt = 1; attempt <= JobTaskProcessor.SCENE_GENERATE_RETRY_TIMES; attempt += 1) {
         try {
+          const currentProvider = providerCandidates[(attempt - 1) % providerCandidates.length];
           const generated = await this.modelGatewayService.generateVideo({
-            provider,
+            provider: currentProvider,
             prompt,
             imageUrl: keyframeUrl,
             durationSec: scene.durationSec,
+            width: 1080,
+            height: 1920,
           });
           if (this.isFallbackResult(generated.raw)) {
             throw new Error('Provider returned fallback clip');
           }
           generatedVideoUrl = generated.videoUrl;
-          generatedRaw = generated.raw;
+          usedProvider = currentProvider;
           success = true;
           break;
         } catch (error) {
@@ -307,8 +349,8 @@ export class JobTaskProcessor extends WorkerHost {
       }
 
       const mediaAsset =
-        success && !this.isFallbackResult(generatedRaw)
-          ? await this.mediaService.createExternalMedia(generatedVideoUrl, MediaType.VIDEO, 'video/mp4', provider)
+        success
+          ? await this.mediaService.createExternalMedia(generatedVideoUrl, MediaType.VIDEO, 'video/mp4', usedProvider)
           : await this.createFallbackClipFromImageUrl(keyframeUrl, scene.durationSec);
 
       if (!success) {
@@ -470,19 +512,22 @@ export class JobTaskProcessor extends WorkerHost {
     characters: Array<{
       name: string;
       profileText: string;
+      isConfirmed: boolean;
       referenceImageUrl: string | null;
       imageAsset: { id: string; bucket: string; objectKey: string } | null;
     }>,
   ) {
+    const effectiveCharacters = this.pickCharactersForGeneration(characters);
     const detailLines: string[] = [
       '角色一致性约束：',
       '- 在同一系列所有视频中，角色主体必须一致：脸型、五官、发型轮廓、年龄感和体态稳定。',
+      '- 参考图仅用于锁定角色身份，不用于复制参考图中的动作、服装、妆造、背景与构图。',
       '- 服装、妆造、配饰允许按分镜场景变化，但必须保持为同一角色，不得身份漂移。',
       '- 除非分镜文案明确要求，不新增主角色，不替换既有角色。',
     ];
 
     let primaryReferenceImageUrl: string | undefined;
-    for (const character of characters) {
+    for (const character of effectiveCharacters) {
       const imageUrl = await this.resolveCharacterImageUrl(character);
       if (imageUrl && !primaryReferenceImageUrl) {
         primaryReferenceImageUrl = imageUrl;
@@ -493,7 +538,7 @@ export class JobTaskProcessor extends WorkerHost {
       }
     }
 
-    if (characters.length === 0) {
+    if (effectiveCharacters.length === 0) {
       detailLines.push(`- 角色设定：${fallbackCharacterProfile}`);
     }
 
@@ -507,18 +552,56 @@ export class JobTaskProcessor extends WorkerHost {
     referenceImageUrl: string | null;
     imageAsset: { id: string; bucket: string; objectKey: string } | null;
   }) {
+    const preferredReference = this.pickModelReachableUrl(character.referenceImageUrl);
+    if (preferredReference) {
+      return preferredReference;
+    }
+
     if (character.imageAsset) {
       if (character.imageAsset.bucket === 'external') {
-        return character.imageAsset.objectKey;
+        const externalObjectUrl = this.pickModelReachableUrl(character.imageAsset.objectKey);
+        if (externalObjectUrl) {
+          return externalObjectUrl;
+        }
       }
       try {
         const signed = await this.mediaService.getPresignedReadUrl(character.imageAsset.id);
-        return signed.url;
+        const signedUrl = this.pickModelReachableUrl(signed.url);
+        if (signedUrl) {
+          return signedUrl;
+        }
       } catch {
         // ignore and fallback to referenceImageUrl
       }
     }
     return character.referenceImageUrl ?? undefined;
+  }
+
+  private pickCharactersForGeneration<
+    T extends {
+      isConfirmed: boolean;
+      referenceImageUrl: string | null;
+      imageAsset: { id: string; bucket: string; objectKey: string } | null;
+    },
+  >(characters: T[]) {
+    const confirmed = characters.filter((item) => item.isConfirmed);
+    if (confirmed.length > 0) return confirmed;
+    return characters.filter((item) => Boolean(item.referenceImageUrl || item.imageAsset));
+  }
+
+  private pickRequestedCharacters<
+    T extends {
+      id: string;
+      isConfirmed: boolean;
+      referenceImageUrl: string | null;
+      imageAsset: { id: string; bucket: string; objectKey: string } | null;
+    },
+  >(characters: T[], selectedCharacterIds?: string[]) {
+    if (!selectedCharacterIds || selectedCharacterIds.length === 0) {
+      return characters;
+    }
+    const selectedSet = new Set(selectedCharacterIds);
+    return characters.filter((item) => selectedSet.has(item.id));
   }
 
   private splitScenes(text: string): string[] {
@@ -537,13 +620,165 @@ export class JobTaskProcessor extends WorkerHost {
     return payload.fallback === true;
   }
 
+  private buildKeyframePrompt(style: string, sceneText: string, sceneIndex: number, sceneTotal: number) {
+    return [
+      `风格：${this.buildSceneStyle(style, sceneText)}`,
+      `分镜：第${sceneIndex}镜 / 共${sceneTotal}镜`,
+      `分镜内容：${sceneText}`,
+      '镜头要求：电影感、构图清晰、主体突出、细节真实、光影自然、1080x1920竖屏。',
+      ...this.buildSceneVisualHints(sceneText),
+      ...this.buildCharacterActionAndWardrobeHints(sceneText, sceneIndex),
+      '- 背景必须根据当前分镜场景重建，禁止复用参考图中的背景、房间布局、景别和机位。',
+      '- 该分镜的动作、服装、妆造、道具与景别必须服务当前场景，不要与其他分镜雷同。',
+      '角色动作、肢体、服装与道具以分镜场景为准，避免照搬参考图中的姿态与穿搭。',
+      '不要输出任何角色设定描述文本，角色一致性由参考图约束。',
+    ].join('\n');
+  }
+
   private withNoTextConstraint(prompt: string) {
     return [
       prompt,
       '画面约束：',
+      '- 角色主体以参考图为准进行一致性生成，不改脸、不换人。',
+      '- 角色主体必须与参考图保持同一身份：五官比例、脸型轮廓、发际线与发型特征保持稳定。',
+      '- 参考图仅用于身份一致性，不要复用参考图中的动作、服装、妆造、背景、机位与构图。',
+      '- 背景环境必须依据当前分镜独立生成，不得沿用参考图原背景。',
+      '- 动作姿态、服装与道具必须根据当前分镜内容自动匹配，保证场景协调自然。',
+      '- 不同分镜之间避免机械重复同一动作和同款穿搭，除非脚本明确要求。',
+      '- 如身份一致性与场景动作/服装存在冲突，优先保证同一人物身份，再优化场景匹配。',
+      '- 允许服装与妆造按分镜变化，但不得改变人物身份或变成另一张脸。',
       '- 禁止出现任何字幕、文字、数字、logo、水印、贴纸与可读字符。',
       '- 画面中不得包含与分镜文本相关的任何屏幕文字。',
     ].join('\n');
+  }
+
+  private withHardIdentityConstraint(prompt: string) {
+    return [
+      prompt,
+      '高优先级一致性指令：',
+      '- 人物身份必须与参考角色为同一人，严禁换脸、换人种、换年龄段。',
+      '- 在保证同一人物前提下，动作、肢体、服装、背景按当前分镜场景变化。',
+    ].join('\n');
+  }
+
+  private buildSceneVisualHints(sceneText: string) {
+    const hints: string[] = ['场景定制指令：'];
+
+    if (/(清晨|早晨|晨光|日出)/.test(sceneText)) {
+      hints.push('- 时间氛围：清晨自然光，暖金色调，空气感与呼吸感明显。');
+    } else if (/(夜|夜晚|深夜|黄昏|傍晚|霓虹)/.test(sceneText)) {
+      hints.push('- 时间氛围：夜景或低照度光影，保留层次与高光细节。');
+    }
+
+    if (/(卧室|客厅|室内|房间|教室|办公室|厨房|书房)/.test(sceneText)) {
+      hints.push('- 空间设定：室内构图，主体与环境比例自然，避免空洞背景。');
+    } else if (/(街道|公园|海边|山|操场|天台|户外|公路)/.test(sceneText)) {
+      hints.push('- 空间设定：户外景别，加入景深和环境层次，增强临场感。');
+    }
+
+    if (/(奔跑|跑|走|推门|开门|转身|抬头|回头|拥抱|挥手)/.test(sceneText)) {
+      hints.push('- 动作表现：捕捉动作瞬间与身体重心，避免僵硬摆拍。');
+    } else if (/(坐|写|阅读|思考|发呆|凝视|对话|倾听)/.test(sceneText)) {
+      hints.push('- 动作表现：以细微表情和手部细节强化情绪表达。');
+    }
+
+    if (/(坚定|勇气|希望|治愈|温柔|放松|平静|自信)/.test(sceneText)) {
+      hints.push('- 情绪调性：人物神态自然克制，避免夸张表演。');
+    }
+
+    if (hints.length === 1) {
+      hints.push('- 根据分镜文本自动匹配最自然的动作、服装和镜头语言。');
+    }
+
+    return hints;
+  }
+
+  private buildCharacterActionAndWardrobeHints(sceneText: string, sceneIndex: number) {
+    const hints: string[] = ['角色动作与着装指令：'];
+
+    if (/(跑|奔跑|快走|追赶|冲刺|运动|训练)/.test(sceneText)) {
+      hints.push('- 动作：动态运动姿态，身体重心前移，肢体舒展。');
+      hints.push('- 着装：运动或机能感穿搭，便于动作展开。');
+    } else if (/(工作|会议|办公室|演讲|上课|学习|写作|阅读)/.test(sceneText)) {
+      hints.push('- 动作：以手部与视线细节表达专注，动作克制自然。');
+      hints.push('- 着装：简洁利落的通勤/学习场景穿搭。');
+    } else if (/(夜|晚|雨|风|街头|通勤|地铁|公交)/.test(sceneText)) {
+      hints.push('- 动作：步态与回眸等过渡动作自然，体现环境互动。');
+      hints.push('- 着装：符合天气与时间的外套层次搭配。');
+    } else if (/(居家|卧室|客厅|休息|放松|清晨|睡前)/.test(sceneText)) {
+      hints.push('- 动作：呼吸、整理衣物、坐卧起身等生活化细节。');
+      hints.push('- 着装：舒适自然的居家或轻休闲穿搭。');
+    } else {
+      const palette = sceneIndex % 3;
+      if (palette === 0) {
+        hints.push('- 动作：站姿与手势结合，强调情绪节奏变化。');
+        hints.push('- 着装：简洁层次穿搭，避免与其他分镜同款同色。');
+      } else if (palette === 1) {
+        hints.push('- 动作：轻转身或抬头凝视，加入瞬间动态感。');
+        hints.push('- 着装：根据场景温度和功能调整材质与廓形。');
+      } else {
+        hints.push('- 动作：微表情与上半身肢体配合，避免僵硬定格。');
+        hints.push('- 着装：强调场景适配性，不重复前镜头搭配。');
+      }
+    }
+
+    return hints;
+  }
+
+  private buildSceneStyle(style: string, sceneText: string) {
+    const sanitizedStyle = this.removeLegacyStylePhrase(style);
+    let sceneStyle = '电影感写实风格';
+
+    if (/(清晨|早晨|晨光|日出)/.test(sceneText)) {
+      sceneStyle = '清晨写实电影风，暖光通透，层次柔和';
+    } else if (/(夜|夜晚|深夜|黄昏|傍晚|霓虹)/.test(sceneText)) {
+      sceneStyle = '夜景电影风，低照度高层次，冷暖对比明确';
+    } else if (/(室内|卧室|客厅|书房|办公室|教室)/.test(sceneText)) {
+      sceneStyle = '室内叙事写实风，空间关系清晰，人物与环境平衡';
+    } else if (/(户外|街道|公园|海边|山|公路|操场)/.test(sceneText)) {
+      sceneStyle = '户外电影纪实风，景深自然，环境氛围突出';
+    }
+
+    return sanitizedStyle ? `${sceneStyle}；融合系列调性：${sanitizedStyle}` : sceneStyle;
+  }
+
+  private removeLegacyStylePhrase(style: string) {
+    if (!style) return '';
+    return style
+      .replaceAll(JobTaskProcessor.LEGACY_STYLE_PHRASE, '')
+      .replace(
+        /温暖低饱和色调\s*[，,、;；]?\s*快剪日常碎片\+?慢镜头感悟时刻\s*[，,、;；]?\s*bgm轻柔转励志\s*[，,、;；]?\s*节奏张弛有度/g,
+        '',
+      )
+      .replace(/\s{2,}/g, ' ')
+      .replace(/^[，,、;；\s]+|[，,、;；\s]+$/g, '')
+      .trim();
+  }
+
+  private pickModelReachableUrl(raw?: string | null) {
+    const value = raw?.trim();
+    if (!value) return null;
+    if (!this.isModelReachableHttpUrl(value)) return null;
+    return value;
+  }
+
+  private isModelReachableHttpUrl(value: string) {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      return false;
+    }
+
+    if (!['http:', 'https:'].includes(url.protocol)) return false;
+    const hostname = url.hostname.toLowerCase();
+    if (!hostname) return false;
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return false;
+    if (hostname.endsWith('.local')) return false;
+    if (/^10\./.test(hostname)) return false;
+    if (/^192\.168\./.test(hostname)) return false;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)) return false;
+    return true;
   }
 
   private buildFallbackImageUrl(sceneId: string) {
@@ -575,7 +810,7 @@ export class JobTaskProcessor extends WorkerHost {
         '-r',
         '25',
         '-vf',
-        'scale=1080:1920:force_original_aspect_ratio=cover,format=yuv420p',
+        'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
         '-c:v',
         'libx264',
         '-pix_fmt',
@@ -592,16 +827,8 @@ export class JobTaskProcessor extends WorkerHost {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(
-        `Fallback clip synthesis failed (${message}), using external placeholder clip`,
-      );
-      const seed = Math.random().toString(36).slice(2, 10);
-      const placeholderUrl = `https://samplelib.com/lib/preview/mp4/sample-5s.mp4?seed=${seed}`;
-      return this.mediaService.createExternalMedia(
-        placeholderUrl,
-        MediaType.VIDEO,
-        'video/mp4',
-        'fallback',
+      throw new InternalServerErrorException(
+        `Fallback clip synthesis failed: ${message}. Please ensure ffmpeg is installed and available in PATH.`,
       );
     } finally {
       await fs.rm(workDir, { recursive: true, force: true });
@@ -616,7 +843,8 @@ export class JobTaskProcessor extends WorkerHost {
       message.includes('requires textInputs or referenceMediaIds') ||
       message.includes('must be generated first') ||
       message.includes('No keyframes available for clip generation') ||
-      message.includes('No generated scene clips found');
+      message.includes('No generated scene clips found') ||
+      message.includes('未找到可用角色参考图');
     if (nonRetryable) {
       await this.prisma.jobTask.update({
         where: { id: task.id },

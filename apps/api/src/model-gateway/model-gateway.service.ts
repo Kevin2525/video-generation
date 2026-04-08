@@ -8,6 +8,7 @@ import {
   AsrInput,
   GenerateImageInput,
   GenerateImageResult,
+  GenerateVideoPromptInput,
   GenerateSeriesFrameworkInput,
   GenerateSeriesFrameworkResult,
   GenerateVideoInput,
@@ -133,6 +134,51 @@ export class ModelGatewayService {
     }
   }
 
+  async generateVideoPrompt(input: GenerateVideoPromptInput) {
+    const endpoint = this.configService.get<string>('DOUBAO_TEXT_ENDPOINT');
+    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    if (!endpoint || !apiKey) {
+      return this.buildProfessionalVideoPrompt(input);
+    }
+
+    const prompt = [
+      '你是专业视频提示语生成器（video prompt skill）。',
+      '请把分镜文案转换为可用于文生视频模型的高质量提示语。',
+      '要求：',
+      '1) 一行输出，不要 JSON，不要 Markdown；',
+      '2) 明确主体动作、场景环境、光线、镜头语言、质感与情绪；',
+      '3) 保持角色主体一致，但服装与妆造可随场景变化；',
+      '4) 结果必须适配 1080x1920 竖屏；',
+      '5) 禁止出现任何文字、字幕、logo、水印相关描述。',
+      `视频风格: ${input.style}`,
+      `角色一致性约束: ${input.characterConsistency}`,
+      `分镜文案: ${input.sceneText}`,
+    ].join('\n');
+
+    try {
+      const response = this.isEndpointId(endpoint)
+        ? await this.callDoubaoByEndpointId(endpoint, apiKey, prompt)
+        : await axios.post(
+            endpoint,
+            { prompt },
+            {
+              headers: { Authorization: `Bearer ${apiKey}` },
+              timeout: this.modelHttpTimeoutMs(),
+            },
+          );
+
+      const text = this.pickText(response.data);
+      if (!text) {
+        throw new Error('video prompt response missing text');
+      }
+      return text.trim();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Video prompt generation failed, using local fallback: ${message}`);
+      return this.buildProfessionalVideoPrompt(input);
+    }
+  }
+
   validateScriptGenerationConfig() {
     const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
       (key) => !this.configService.get<string>(key),
@@ -221,8 +267,11 @@ export class ModelGatewayService {
     );
     const apiKey = this.configService.get<string>(isSeedDance ? 'SEEDDANCE_API_KEY' : 'DOUBAO_API_KEY');
     if (!endpoint || !apiKey) {
-      this.logger.warn(`${provider} video config missing, using placeholder video fallback`);
-      return { videoUrl: this.buildPlaceholderVideoUrl(), raw: { fallback: true } };
+      const missing = [
+        isSeedDance ? 'SEEDDANCE_VIDEO_ENDPOINT' : 'DOUBAO_VIDEO_ENDPOINT',
+        isSeedDance ? 'SEEDDANCE_API_KEY' : 'DOUBAO_API_KEY',
+      ].filter((key) => !this.configService.get<string>(key));
+      throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
     }
 
     try {
@@ -241,6 +290,10 @@ export class ModelGatewayService {
                 prompt: input.prompt,
                 imageUrl: input.imageUrl,
                 durationSec: input.durationSec ?? 4,
+                width: input.width ?? 1080,
+                height: input.height ?? 1920,
+                size: `${input.width ?? 1080}x${input.height ?? 1920}`,
+                resolution: `${input.width ?? 1080}x${input.height ?? 1920}`,
               },
               {
                 headers: { Authorization: `Bearer ${apiKey}` },
@@ -248,16 +301,15 @@ export class ModelGatewayService {
               },
             );
 
-      const videoUrl = this.pickUrl(response.data, ['videoUrl', 'video_url', 'url']);
+      const videoUrl = this.pickUrl(response.data, ['videoUrl', 'video_url', 'url', 'video']);
       if (!videoUrl) {
         throw new Error(`${provider} video response missing video url`);
       }
 
-      return { videoUrl, raw: response.data };
+      return { videoUrl, raw: { ...((response.data as object) ?? {}), provider } };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`${provider} video generation failed, using placeholder fallback: ${message}`);
-      return { videoUrl: this.buildPlaceholderVideoUrl(), raw: { fallback: true, message } };
+      const message = this.formatProviderError(error);
+      throw new InternalServerErrorException(`${provider} video generation failed: ${message}`);
     }
   }
 
@@ -340,13 +392,21 @@ export class ModelGatewayService {
     const baseUrl =
       this.configService.get<string>('DOUBAO_IMAGE_BASE_URL') ??
       'https://ark.cn-beijing.volces.com/api/v3/images/generations';
+    const payload: Record<string, unknown> = {
+      model: endpointId,
+      prompt,
+    };
+    if (referenceImageUrl) {
+      // Different doubao image endpoints may use different field names.
+      // Send compatible aliases to maximize the chance that reference image conditioning is applied.
+      payload.image = referenceImageUrl;
+      payload.image_url = referenceImageUrl;
+      payload.reference_image_url = referenceImageUrl;
+      payload.referenceImageUrl = referenceImageUrl;
+    }
     return axios.post(
       baseUrl,
-      {
-        model: endpointId,
-        prompt,
-        image: referenceImageUrl,
-      },
+      payload,
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -364,16 +424,25 @@ export class ModelGatewayService {
     imageUrl?: string,
     durationSec = 4,
   ) {
-    const baseUrl =
+    const taskBaseUrl =
       this.configService.get<string>('DOUBAO_VIDEO_BASE_URL') ??
-      'https://ark.cn-beijing.volces.com/api/v3/videos/generations';
-    return axios.post(
-      baseUrl,
+      'https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks';
+    const resolution = '1080p';
+    const ratio = '9:16';
+    const decoratedPrompt = `${prompt} --resolution ${resolution} --ratio ${ratio} --dur ${durationSec}`;
+    const content: Array<Record<string, unknown>> = [{ type: 'text', text: decoratedPrompt }];
+    if (imageUrl) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: imageUrl },
+      });
+    }
+
+    const createResp = await axios.post(
+      taskBaseUrl,
       {
         model: endpointId,
-        prompt,
-        image: imageUrl,
-        duration: durationSec,
+        content,
       },
       {
         headers: {
@@ -383,6 +452,46 @@ export class ModelGatewayService {
         timeout: this.modelHttpTimeoutMs(),
       },
     );
+
+    const taskId = this.pickString(createResp.data, ['id', 'task_id', 'taskId']);
+    if (!taskId) {
+      throw new Error('Doubao video create task response missing id');
+    }
+
+    const pollTimeoutMs = this.videoPollTimeoutMs();
+    const pollIntervalMs = this.videoPollIntervalMs();
+    const start = Date.now();
+    let lastStatus = 'unknown';
+    while (Date.now() - start < pollTimeoutMs) {
+      const statusResp = await axios.get(`${taskBaseUrl}/${taskId}`, {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: this.modelHttpTimeoutMs(),
+      });
+      const statusPayload =
+        statusResp.data?.data && typeof statusResp.data.data === 'object'
+          ? statusResp.data.data
+          : statusResp.data;
+      const status = (this.pickString(statusPayload, ['status', 'state']) ?? '').toLowerCase();
+      if (status) {
+        lastStatus = status;
+      }
+      if (status === 'succeeded' || status === 'success' || status === 'completed') {
+        return { ...statusResp, data: statusPayload };
+      }
+      if (status === 'failed' || status === 'canceled' || status === 'cancelled') {
+        const reason =
+          this.pickString(statusPayload, ['message', 'error_message', 'reason']) ??
+          this.pickString(statusResp.data?.error, ['message']) ??
+          '';
+        throw new Error(`Doubao video task ${taskId} ended with status ${status}${reason ? `: ${reason}` : ''}`);
+      }
+      await this.sleep(pollIntervalMs);
+    }
+
+    throw new Error(`Doubao video task ${taskId} polling timeout, last status=${lastStatus}`);
   }
 
   private async tryGenerateImageWithInfsh(input: GenerateImageInput): Promise<GenerateImageResult | null> {
@@ -584,9 +693,37 @@ export class ModelGatewayService {
     return `https://placehold.co/1080x1920.png?seed=${seed}`;
   }
 
-  private buildPlaceholderVideoUrl(): string {
-    const seed = Math.random().toString(36).slice(2, 10);
-    return `https://samplelib.com/lib/preview/mp4/sample-5s.mp4?seed=${seed}`;
+  private videoPollTimeoutMs(): number {
+    const raw = this.configService.get<string>('VIDEO_TASK_TIMEOUT_MS');
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+    return 180000;
+  }
+
+  private videoPollIntervalMs(): number {
+    const raw = this.configService.get<string>('VIDEO_TASK_POLL_INTERVAL_MS');
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+    return 3000;
+  }
+
+  private sleep(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private buildProfessionalVideoPrompt(input: GenerateVideoPromptInput): string {
+    return [
+      `维持原有风格（${input.style}），`,
+      `围绕分镜“${input.sceneText}”，`,
+      '角色主体一致，服装与妆造根据场景自然变化，',
+      '强调环境光与氛围（电影感、浅景深、细节清晰、高质感），',
+      '镜头语言包含特写与平滑运动，节奏自然，',
+      '1080x1920竖屏构图，干净背景，禁止任何字幕或可读文字。',
+    ].join('');
   }
 
   private buildLocalScriptRewrite(input: RewriteScriptInput): string {
@@ -747,6 +884,9 @@ export class ModelGatewayService {
   }
 
   private pickUrl(payload: unknown, fields: string[]): string | null {
+    const found = this.pickString(payload, fields);
+    if (found) return found;
+
     if (!payload || typeof payload !== 'object') return null;
     const p = payload as Record<string, unknown>;
     if (Array.isArray(p.data) && p.data.length > 0) {
@@ -768,6 +908,47 @@ export class ModelGatewayService {
     if (p.data && typeof p.data === 'object') {
       return this.pickUrl(p.data, fields);
     }
+    return null;
+  }
+
+  private pickString(payload: unknown, fields: string[]): string | null {
+    if (payload == null) return null;
+    if (typeof payload === 'string') {
+      const trimmed = payload.trim();
+      return trimmed || null;
+    }
+    if (typeof payload === 'number' || typeof payload === 'boolean') {
+      return String(payload);
+    }
+
+    const queue: unknown[] = [payload];
+    const visited = new Set<unknown>();
+    let depthGuard = 0;
+
+    while (queue.length > 0 && depthGuard < 500) {
+      depthGuard += 1;
+      const current = queue.shift();
+      if (!current || typeof current !== 'object') continue;
+      if (visited.has(current)) continue;
+      visited.add(current);
+
+      if (Array.isArray(current)) {
+        for (const item of current) queue.push(item);
+        continue;
+      }
+
+      const record = current as Record<string, unknown>;
+      for (const field of fields) {
+        const direct = record[field];
+        if (typeof direct === 'string' && direct.trim()) return direct.trim();
+        if (typeof direct === 'number' || typeof direct === 'boolean') return String(direct);
+      }
+
+      for (const value of Object.values(record)) {
+        queue.push(value);
+      }
+    }
+
     return null;
   }
 }

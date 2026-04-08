@@ -21,7 +21,15 @@ export interface GenerateVideoInput {
   prompt: string;
   imageUrl?: string;
   durationSec?: number;
+  width?: number;
+  height?: number;
   provider?: 'doubao' | 'seeddance';
+}
+
+export interface GenerateVideoPromptInput {
+  style: string;
+  sceneText: string;
+  characterConsistency: string;
 }
 
 export interface AsrInput {

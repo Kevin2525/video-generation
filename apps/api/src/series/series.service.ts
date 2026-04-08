@@ -4,6 +4,7 @@ import { AuditService } from '../audit/audit.service';
 import { MediaService } from '../media/media.service';
 import { ModelGatewayService } from '../model-gateway/model-gateway.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { AddSeriesCharacterDto } from './dto/add-series-character.dto';
 import { CreateSeriesDto } from './dto/create-series.dto';
 import { GenerateCharacterImageDto } from './dto/generate-character-image.dto';
 import { GenerateSeriesFrameworkDto } from './dto/generate-series-framework.dto';
@@ -125,10 +126,10 @@ export class SeriesService {
         assetId = media.id;
       }
       imageUrl = referenceImageUrl;
-      prompt = `reference-image:${dto.name}`;
+      prompt = 'reference-image';
       provider = 'reference';
     } else {
-      prompt = this.buildCharacterPrompt(dto.style, dto.name, profileText);
+      prompt = this.buildCharacterPrompt(dto.style, profileText);
       const generated = await this.modelGatewayService.generateImage({
         prompt,
         referenceImageUrl: referenceImageUrl || undefined,
@@ -183,6 +184,83 @@ export class SeriesService {
     });
 
     return generated;
+  }
+
+  async addCharacter(seriesId: string, userId: string, dto: AddSeriesCharacterDto) {
+    const series = await this.prisma.videoSeries.findUnique({
+      where: { id: seriesId },
+      include: {
+        characters: {
+          orderBy: { sortOrder: 'asc' },
+          select: {
+            id: true,
+            name: true,
+            profileText: true,
+            sortOrder: true,
+          },
+        },
+      },
+    });
+    if (!series) {
+      throw new NotFoundException('Series not found');
+    }
+
+    const name = dto.name.trim();
+    if (!name) {
+      throw new BadRequestException('角色名称不能为空');
+    }
+
+    const normalizedCharacters = this.normalizeCharacters([
+      {
+        name,
+        profileText: dto.profileText?.trim() || '',
+        referenceImageUrl: dto.referenceImageUrl?.trim() || undefined,
+        imageAssetId: dto.imageAssetId?.trim() || undefined,
+        prompt: dto.prompt?.trim() || undefined,
+        isConfirmed: dto.isConfirmed ?? true,
+        sortOrder: series.characters.length,
+      },
+    ]);
+
+    if (normalizedCharacters.length === 0) {
+      throw new BadRequestException('请补充角色描述或参考图信息');
+    }
+
+    const prepared = await this.resolveCharacterAssets(series.style, normalizedCharacters);
+    const newCharacter = prepared[0];
+    if (!newCharacter.imageAssetId) {
+      throw new BadRequestException(`角色「${newCharacter.name}」还没有确认图像，请先生成或使用参考图`);
+    }
+
+    const nextSortOrder = series.characters.reduce((max, item) => Math.max(max, item.sortOrder), -1) + 1;
+    const created = await this.prisma.seriesCharacter.create({
+      data: {
+        seriesId: series.id,
+        name: newCharacter.name,
+        profileText: newCharacter.profileText,
+        imageAssetId: newCharacter.imageAssetId,
+        referenceImageUrl: newCharacter.referenceImageUrl,
+        prompt: newCharacter.prompt,
+        isConfirmed: newCharacter.isConfirmed,
+        sortOrder: nextSortOrder,
+      },
+    });
+
+    const allProfiles = [...series.characters.map((item) => `${item.name}：${item.profileText}`), `${created.name}：${created.profileText}`];
+    await this.prisma.videoSeries.update({
+      where: { id: series.id },
+      data: { characterProfile: allProfiles.join('\n') },
+    });
+
+    await this.auditService.log(userId, 'SERIES_CHARACTER_ADDED', 'series_characters', created.id, {
+      seriesId: series.id,
+      name: created.name,
+    });
+
+    return {
+      ...created,
+      imagePreviewUrl: await this.resolveCoverPreviewUrl(created.imageAssetId),
+    };
   }
 
   async list(query: ListSeriesDto) {
@@ -438,11 +516,10 @@ export class SeriesService {
     return characters.map((item) => `${item.name}：${item.profileText}`).join('\n');
   }
 
-  private buildCharacterPrompt(style: string, name: string, profileText: string) {
+  private buildCharacterPrompt(style: string, profileText: string) {
     return [
       '请生成短视频角色形象图，竖版构图，主体清晰，细节真实。',
       `视频风格：${style}`,
-      `角色名称：${name}`,
       `角色描述：${profileText}`,
       '要求：单人角色形象，避免文字水印，突出可复用的人物设定。',
     ].join('\n');
@@ -472,7 +549,7 @@ export class SeriesService {
 
     for (const item of characters) {
       let imageAssetId = item.imageAssetId;
-      const prompt = item.prompt ?? this.buildCharacterPrompt(style, item.name, item.profileText);
+      const prompt = item.prompt ?? this.buildCharacterPrompt(style, item.profileText);
 
       if (!imageAssetId) {
         try {

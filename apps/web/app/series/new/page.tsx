@@ -15,10 +15,15 @@ type CharacterDraft = {
   imageAssetId: string;
   previewUrl: string;
   prompt: string;
+  lastGeneratedPromptKey: string;
   generating: boolean;
   uploading: boolean;
   error: string;
 };
+
+function buildCharacterPromptKey(style: string, profileText: string, referenceImageUrl: string) {
+  return [style.trim(), profileText.trim(), referenceImageUrl.trim()].join('||');
+}
 
 function createCharacterDraft(seed = Date.now()) {
   return {
@@ -30,6 +35,7 @@ function createCharacterDraft(seed = Date.now()) {
     imageAssetId: '',
     previewUrl: '',
     prompt: '',
+    lastGeneratedPromptKey: '',
     generating: false,
     uploading: false,
     error: '',
@@ -152,6 +158,7 @@ export default function NewSeriesPage() {
 
   async function generateCharacterImage(index: number, useReferenceAsFinal = false) {
     const role = characters[index];
+    const promptKey = buildCharacterPromptKey(style, role.profileText, role.referenceImageUrl);
     if (!style.trim()) {
       setError('请先填写视频风格，再生成角色形象图');
       return;
@@ -188,8 +195,10 @@ export default function NewSeriesPage() {
       updateCharacter(index, {
         generating: false,
         imageAssetId: result.assetId,
+        referenceImageUrl: result.imageUrl,
         previewUrl: result.imageUrl,
         prompt: result.prompt,
+        lastGeneratedPromptKey: useReferenceAsFinal ? '' : promptKey,
         error: '',
       });
     } catch (err) {
@@ -277,7 +286,7 @@ export default function NewSeriesPage() {
   }
 
   return (
-    <main className="page">
+    <section className="page" aria-busy={loading}>
       <div className="card glass-card header-row" style={{ marginBottom: 12 }}>
         <div>
           <h1 className="title hero-title">新建视频系列</h1>
@@ -398,7 +407,11 @@ export default function NewSeriesPage() {
                       }}
                     />
                   </label>
-                  {role.uploading ? <span className="meta-pill">上传中...</span> : null}
+                  {role.uploading ? (
+                    <span className="meta-pill" role="status" aria-live="polite">
+                      上传中...
+                    </span>
+                  ) : null}
                   {!role.uploading && role.referenceAssetId ? <span className="meta-pill">已上传参考图</span> : null}
                 </div>
 
@@ -409,7 +422,13 @@ export default function NewSeriesPage() {
                     disabled={role.generating || role.uploading}
                     onClick={() => generateCharacterImage(index, false)}
                   >
-                    {role.generating ? '生成中...' : '生成角色图'}
+                    {role.generating
+                      ? '生成中...'
+                      : role.imageAssetId &&
+                          role.lastGeneratedPromptKey ===
+                            buildCharacterPromptKey(style, role.profileText, role.referenceImageUrl)
+                        ? '重新生成'
+                        : '生成角色图'}
                   </button>
                   <button
                     type="button"
@@ -424,7 +443,14 @@ export default function NewSeriesPage() {
 
                 {role.previewUrl ? (
                   <div className="series-character-preview">
-                    <img src={role.previewUrl} alt={`${role.name || `角色${index + 1}`} 形象`} />
+                    <img
+                      src={role.previewUrl}
+                      alt={`${role.name || `角色${index + 1}`} 形象`}
+                      loading="lazy"
+                      decoding="async"
+                      width={1080}
+                      height={1920}
+                    />
                   </div>
                 ) : null}
                 {role.error ? (
@@ -448,9 +474,13 @@ export default function NewSeriesPage() {
               {loading ? '创建中...' : '确认角色并创建系列'}
             </span>
           </button>
-          {error ? <p style={{ color: 'var(--danger)', margin: 0, wordBreak: 'break-word' }}>{error}</p> : null}
+          {error ? (
+            <p role="alert" style={{ color: 'var(--danger)', margin: 0, wordBreak: 'break-word' }}>
+              {error}
+            </p>
+          ) : null}
         </section>
       </form>
-    </main>
+    </section>
   );
 }

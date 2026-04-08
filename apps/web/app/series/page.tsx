@@ -53,47 +53,38 @@ export default function SeriesPage() {
   }, [sort]);
 
   return (
-    <main className="page">
-      <section className="card glass-card header-row">
-        <div>
-          <h1 className="title hero-title">视频系列列表</h1>
-          <p className="muted">管理系列框架，进入系列后可预览和创作视频。</p>
-          <div className="meta-row">
-            <span className="meta-pill">Series Console</span>
-            <span className="meta-pill">Pipeline Ready</span>
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <Link href="/login" className="btn btn-ghost">
-            <span className="btn-content">
-              <IconLogin size={15} />
-              重新登录
-            </span>
-          </Link>
-          <Link href="/series/new" className="btn btn-primary">
-            <span className="btn-content">
-              <IconPlus size={15} />
-              新建系列
-            </span>
-          </Link>
-        </div>
-      </section>
+    <section className="page page-fluid" aria-busy={loading}>
+      <Link href="/login" className="btn btn-ghost home-login-fixed">
+        <span className="btn-content">
+          <IconLogin size={15} />
+          重新登录
+        </span>
+      </Link>
 
-      <section className="card" style={{ marginTop: 14 }}>
+      <section className="card" style={{ marginTop: 8 }}>
         <div className="toolbar-grid">
           <input
             className="input"
+            name="keyword"
+            autoComplete="off"
             placeholder="搜索风格/角色/标题"
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
+            aria-label="搜索系列"
           />
-          <select className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
+          <select
+            className="select"
+            name="sort"
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            aria-label="系列排序"
+          >
             <option value="createdAt_desc">创建时间 ↓</option>
             <option value="createdAt_asc">创建时间 ↑</option>
             <option value="videoCount_desc">视频数 ↓</option>
             <option value="videoCount_asc">视频数 ↑</option>
           </select>
-          <button className="btn btn-primary" onClick={load} disabled={loading}>
+          <button className="btn btn-primary" type="button" onClick={load} disabled={loading} aria-label="搜索">
             <span className="btn-content">
               <IconSearch size={15} />
               {loading ? '加载中' : '搜索'}
@@ -111,11 +102,36 @@ export default function SeriesPage() {
             <span className="meta-pill">{rows.length} 个系列</span>
           </div>
           <div className="series-grid">
+            <Link href="/series/new" className="card glass-card series-card series-create-card" aria-label="新建系列">
+              <div className="series-create-icon">
+                <IconPlus size={20} />
+              </div>
+              <h3 className="title" style={{ margin: 0 }}>
+                新建系列
+              </h3>
+              <p className="muted" style={{ margin: 0 }}>
+                创建新的视频系列框架
+              </p>
+            </Link>
+
             {rows.map((item, idx) => (
-              <Link key={item.id} href={`/series/${item.id}`} className="card glass-card series-card">
+              <Link
+                key={item.id}
+                href={`/series/${item.id}`}
+                className="card glass-card series-card"
+                aria-label={`进入系列 ${item.title}`}
+              >
                 <div className="series-cover-frame">
                   {item.coverPreviewUrl ? (
-                    <img className="series-cover-image" src={item.coverPreviewUrl} alt={`${item.title} 封面`} />
+                    <img
+                      className="series-cover-image"
+                      src={item.coverPreviewUrl}
+                      alt={`${item.title} 封面`}
+                      loading="lazy"
+                      decoding="async"
+                      width={1280}
+                      height={720}
+                    />
                   ) : (
                     <div className="series-cover-fallback">
                       <p className="mono" style={{ margin: 0 }}>
@@ -127,10 +143,17 @@ export default function SeriesPage() {
                 </div>
                 {item.characters?.length ? (
                   <div className="series-role-mosaic">
-                    {item.characters.map((role, roleIdx) => (
+                    {item.characters.slice(0, 4).map((role, roleIdx) => (
                       <div key={role.id} className="series-role-tile" title={role.name}>
                         {role.imagePreviewUrl ? (
-                          <img src={role.imagePreviewUrl} alt={`${role.name} 角色缩略图`} />
+                          <img
+                            src={role.imagePreviewUrl}
+                            alt={`${role.name} 角色缩略图`}
+                            loading="lazy"
+                            decoding="async"
+                            width={120}
+                            height={120}
+                          />
                         ) : (
                           <span className="mono">{role.name.slice(0, 2)}</span>
                         )}
@@ -159,9 +182,7 @@ export default function SeriesPage() {
                 </div>
               </Link>
             ))}
-            {rows.length === 0 ? (
-              <div className="card muted series-empty">暂无数据，先创建第一个视频系列。</div>
-            ) : null}
+            {rows.length === 0 ? <div className="card muted series-empty">暂无数据，请先创建系列。</div> : null}
           </div>
           {rows.length > 0 ? (
             <div className="meta-row" style={{ marginTop: 12 }}>
@@ -170,6 +191,6 @@ export default function SeriesPage() {
           ) : null}
         </section>
       )}
-    </main>
+    </section>
   );
 }

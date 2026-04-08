@@ -18,7 +18,17 @@ type EpisodeDetail = {
   id: string;
   title: string;
   status: string;
-  series: { id: string; title: string };
+  series: {
+    id: string;
+    title: string;
+    style?: string;
+    characters?: Array<{
+      id: string;
+      name: string;
+      referenceImageUrl?: string | null;
+      imageAsset?: { id: string; objectKey: string; bucket: string; provider?: string } | null;
+    }>;
+  };
   scripts: { id: string; rewrittenText: string | null; confirmedText: string | null; version: number }[];
   scenes: Array<{
     id: string;
@@ -27,12 +37,12 @@ type EpisodeDetail = {
     keyframes: Array<{
       id: string;
       prompt?: string | null;
-      media?: { id: string; objectKey: string; bucket: string } | null;
+      media?: { id: string; objectKey: string; bucket: string; provider?: string } | null;
     }>;
     clips: Array<{
       id: string;
       prompt?: string | null;
-      media?: { id: string; objectKey: string; bucket: string } | null;
+      media?: { id: string; objectKey: string; bucket: string; provider?: string } | null;
     }>;
   }>;
   compositions: Array<{ id: string; status: string; output?: { id: string } | null }>;
@@ -47,7 +57,8 @@ type JobTask = {
   errorMessage?: string | null;
 };
 
-type MediaPreview = { id: string; objectKey: string; bucket: string };
+type MediaPreview = { id: string; objectKey: string; bucket: string; provider?: string };
+type SeriesCharacter = NonNullable<EpisodeDetail['series']['characters']>[number];
 
 export type StudioStep = 'script' | 'keyframes' | 'clips' | 'compose';
 const SCENE_WINDOW_SIZE = 3;
@@ -72,6 +83,84 @@ function clampWindowStart(value: number, total: number, windowSize = SCENE_WINDO
   return Math.max(0, Math.min(value, maxStart));
 }
 
+function buildSceneHintLines(sceneText: string) {
+  const lines: string[] = [];
+  if (/(清晨|早晨|晨光|日出)/.test(sceneText)) {
+    lines.push('时间氛围：清晨暖光、空气感、自然肤色。');
+  } else if (/(夜|夜晚|深夜|黄昏|傍晚|霓虹)/.test(sceneText)) {
+    lines.push('时间氛围：夜景低照度，保留高光层次和人物轮廓。');
+  }
+
+  if (/(卧室|客厅|室内|房间|教室|办公室|厨房|书房)/.test(sceneText)) {
+    lines.push('空间氛围：室内构图，环境元素与人物关系自然。');
+  } else if (/(街道|公园|海边|山|操场|天台|户外|公路)/.test(sceneText)) {
+    lines.push('空间氛围：户外景深与层次更明显，增强现场感。');
+  }
+
+  if (/(奔跑|跑|走|推门|开门|转身|抬头|回头|拥抱|挥手)/.test(sceneText)) {
+    lines.push('动作重点：突出动作瞬间，避免站桩式摆拍。');
+  } else if (/(坐|写|阅读|思考|发呆|凝视|对话|倾听)/.test(sceneText)) {
+    lines.push('动作重点：细节表情与手部动作自然克制。');
+  }
+
+  if (/(坚定|勇气|希望|治愈|温柔|放松|平静|自信)/.test(sceneText)) {
+    lines.push('情绪重点：神态自然，不夸张。');
+  }
+  return lines;
+}
+
+function removeLegacyStylePhrase(style?: string) {
+  if (!style) return '';
+  return style
+    .replaceAll('温暖低饱和色调，快剪日常碎片+慢镜头感悟时刻，bgm轻柔转励志，节奏张弛有度', '')
+    .replace(
+      /温暖低饱和色调\s*[，,、;；]?\s*快剪日常碎片\+?慢镜头感悟时刻\s*[，,、;；]?\s*bgm轻柔转励志\s*[，,、;；]?\s*节奏张弛有度/g,
+      '',
+    )
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[，,、;；\s]+|[，,、;；\s]+$/g, '')
+    .trim();
+}
+
+function normalizeKeyframePromptText(prompt?: string | null) {
+  if (!prompt) return '';
+  return removeLegacyStylePhrase(prompt)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function buildSceneStyle(style: string | undefined, sceneText: string) {
+  const sanitizedStyle = removeLegacyStylePhrase(style);
+  let sceneStyle = '电影感写实风格';
+
+  if (/(清晨|早晨|晨光|日出)/.test(sceneText)) {
+    sceneStyle = '清晨写实电影风，暖光通透，层次柔和';
+  } else if (/(夜|夜晚|深夜|黄昏|傍晚|霓虹)/.test(sceneText)) {
+    sceneStyle = '夜景电影风，低照度高层次，冷暖对比明确';
+  } else if (/(室内|卧室|客厅|书房|办公室|教室)/.test(sceneText)) {
+    sceneStyle = '室内叙事写实风，空间关系清晰，人物与环境平衡';
+  } else if (/(户外|街道|公园|海边|山|公路|操场)/.test(sceneText)) {
+    sceneStyle = '户外电影纪实风，景深自然，环境氛围突出';
+  }
+
+  return sanitizedStyle ? `${sceneStyle}；融合系列调性：${sanitizedStyle}` : sceneStyle;
+}
+
+function buildDefaultKeyframePrompt(sceneText: string, style?: string) {
+  const sceneHintLines = buildSceneHintLines(sceneText);
+  return [
+    `风格：${buildSceneStyle(style, sceneText)}`,
+    `分镜内容：${sceneText}`,
+    '生成要求：角色主体保持与参考图同一人物身份（脸型、五官、发型、年龄感一致）。',
+    `场景协调：动作、服装、妆造、道具、机位和光线以当前分镜内容为准，不照搬参考图。${
+      sceneHintLines.length > 0 ? `\n${sceneHintLines.join('\n')}` : ''
+    }`,
+    '背景要求：背景必须根据当前分镜重建，不沿用参考图背景布局与机位。',
+    '分镜差异：避免与其他分镜重复同一动作和同款穿搭（除非脚本明确要求）。',
+    '画面约束：1080x1920竖屏，禁止字幕、文字、logo、水印与任何可读字符。',
+  ].join('\n');
+}
+
 export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
@@ -92,8 +181,13 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   const [clipSceneCursor, setClipSceneCursor] = useState(0);
   const [keyframePromptMap, setKeyframePromptMap] = useState<Record<string, string>>({});
   const [clipPromptMap, setClipPromptMap] = useState<Record<string, string>>({});
+  const [confirmingScript, setConfirmingScript] = useState(false);
+  const [toastMessage, setToastMessage] = useState('');
+  const [seriesCharactersFallback, setSeriesCharactersFallback] = useState<SeriesCharacter[]>([]);
+  const [selectedCharacterIds, setSelectedCharacterIds] = useState<string[]>([]);
 
   const currentStageId = useMemo(() => stageIdFromStep(step), [step]);
+  const scriptConfirmToastKey = `studio:script-confirmed:${id}`;
 
   function isRunningStatus(status?: string) {
     return status === 'PENDING' || status === 'RUNNING';
@@ -211,6 +305,65 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   }, [id]);
 
   useEffect(() => {
+    setSeriesCharactersFallback([]);
+    setSelectedCharacterIds([]);
+  }, [id]);
+
+  useEffect(() => {
+    if (!episode?.series?.id) return;
+    const episodeCharacters = episode.series.characters ?? [];
+    if (episodeCharacters.length > 0) {
+      setSeriesCharactersFallback(episodeCharacters);
+      return;
+    }
+
+    let canceled = false;
+    apiRequest<{ characters?: SeriesCharacter[] }>(`/series/${episode.series.id}`)
+      .then((seriesDetail) => {
+        if (canceled) return;
+        setSeriesCharactersFallback(seriesDetail.characters ?? []);
+      })
+      .catch(() => {
+        if (canceled) return;
+        setSeriesCharactersFallback([]);
+      });
+
+    return () => {
+      canceled = true;
+    };
+  }, [episode?.series?.id, episode?.series?.characters]);
+
+  useEffect(() => {
+    const mergedCharacters =
+      (episode?.series?.characters?.length ? episode.series.characters : seriesCharactersFallback) ?? [];
+    if (mergedCharacters.length === 0) {
+      if (selectedCharacterIds.length > 0) {
+        setSelectedCharacterIds([]);
+      }
+      return;
+    }
+    const validIds = new Set(mergedCharacters.map((item) => item.id));
+    const next = selectedCharacterIds.filter((item) => validIds.has(item));
+    if (next.length !== selectedCharacterIds.length) {
+      setSelectedCharacterIds(next);
+    }
+  }, [episode?.series?.characters, seriesCharactersFallback, selectedCharacterIds]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const message = window.sessionStorage.getItem(scriptConfirmToastKey);
+    if (!message) return;
+    setToastMessage(message);
+    window.sessionStorage.removeItem(scriptConfirmToastKey);
+  }, [scriptConfirmToastKey]);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = setTimeout(() => setToastMessage(''), 2800);
+    return () => clearTimeout(timer);
+  }, [toastMessage]);
+
+  useEffect(() => {
     if (!job?.id) return;
     const timer = setInterval(() => {
       checkJob(job.id).catch((err) => {
@@ -236,10 +389,16 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
 
   useEffect(() => {
     if (!episode) return;
+    const episodeCharacters = episode.series?.characters ?? [];
+    const effectiveCharacters = episodeCharacters.length > 0 ? episodeCharacters : seriesCharactersFallback;
     const medias = episode.scenes
       .flatMap((scene) => [scene.keyframes[0]?.media, scene.clips[0]?.media])
       .filter((media): media is MediaPreview => Boolean(media));
-    const unresolved = medias.filter((media) => !mediaPreviewUrls[media.id]);
+    const characterMedias = effectiveCharacters
+      .map((character) => character.imageAsset)
+      .filter((media): media is MediaPreview => Boolean(media));
+    const allMedias = [...medias, ...characterMedias];
+    const unresolved = allMedias.filter((media) => !mediaPreviewUrls[media.id]);
     if (unresolved.length === 0) return;
 
     let canceled = false;
@@ -265,7 +424,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
       canceled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [episode]);
+  }, [episode, seriesCharactersFallback]);
 
   const latestOutputMediaId = episode?.compositions.find((item) => item.output?.id)?.output?.id;
 
@@ -291,22 +450,36 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
 
   async function confirmScript(event: FormEvent) {
     event.preventDefault();
+    if (confirmingScript) return;
+    setError('');
+    setConfirmingScript(true);
     try {
       await apiRequest(`/episodes/${id}/script/confirm`, {
         method: 'PUT',
         body: JSON.stringify({ confirmedText: confirmedScript }),
       });
       await loadEpisode();
+      const message = '脚本确认成功，已自动进入下一步：关键帧生成';
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem(scriptConfirmToastKey, message);
+      }
+      router.push(stepRoute(id, 'keyframes'));
     } catch (err) {
       setError(resolveErrorMessage(err, '脚本确认失败'));
+    } finally {
+      setConfirmingScript(false);
     }
   }
 
   async function regenerateKeyframe(sceneId: string, prompt?: string) {
     try {
+      const normalizedPrompt = normalizeKeyframePromptText(prompt);
       await apiRequest(`/scenes/${sceneId}/keyframe`, {
         method: 'PUT',
-        body: JSON.stringify({ prompt: prompt?.trim() || undefined }),
+        body: JSON.stringify({
+          prompt: normalizedPrompt || undefined,
+          referenceImageUrl: primaryCharacterReferenceUrl || undefined,
+        }),
       });
       await loadEpisode();
     } catch (err) {
@@ -343,6 +516,24 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     return mediaPreviewUrls[media.id] ?? (media.bucket === 'external' ? media.objectKey : '');
   };
 
+  const getCharacterReferenceUrl = (character: SeriesCharacter) => {
+    const media = character.imageAsset;
+    if (media?.id && mediaPreviewUrls[media.id]) {
+      return mediaPreviewUrls[media.id];
+    }
+    if (media?.bucket === 'external') {
+      return media.objectKey;
+    }
+    return character.referenceImageUrl ?? '';
+  };
+
+  const isPlaceholderClipMedia = (media?: MediaPreview | null, resolvedUrl?: string) => {
+    if (!media) return false;
+    const raw = `${media.objectKey || ''} ${resolvedUrl || ''}`.toLowerCase();
+    const provider = (media.provider ?? '').toLowerCase();
+    return provider === 'fallback' || raw.includes('samplelib.com/lib/preview/mp4/sample-5s.mp4');
+  };
+
   useEffect(() => {
     if (!episode) return;
     setKeyframeSceneCursor((prev) => clampWindowStart(prev, episode.scenes.length));
@@ -350,12 +541,14 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     setKeyframePromptMap((prev) => {
       const next = { ...prev };
       for (const scene of episode.scenes) {
+        const defaultPrompt = buildDefaultKeyframePrompt(scene.scriptText, episode.series?.style);
+        const latestPrompt = normalizeKeyframePromptText(scene.keyframes[0]?.prompt);
         if (typeof next[scene.id] !== 'string') {
-          next[scene.id] = scene.keyframes[0]?.prompt ?? '';
+          next[scene.id] = latestPrompt || defaultPrompt;
           continue;
         }
-        if (!next[scene.id] && scene.keyframes[0]?.prompt) {
-          next[scene.id] = scene.keyframes[0].prompt ?? '';
+        if (!next[scene.id]) {
+          next[scene.id] = latestPrompt || defaultPrompt;
         }
       }
       return next;
@@ -377,6 +570,15 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
 
   const keyframeScenes = episode?.scenes ?? [];
   const clipScenes = episode?.scenes ?? [];
+  const episodeCharacters = episode?.series?.characters ?? [];
+  const seriesCharacters = episodeCharacters.length > 0 ? episodeCharacters : seriesCharactersFallback;
+  const selectedCharacterReferenceUrls = seriesCharacters
+    .filter((character) => selectedCharacterIds.includes(character.id))
+    .map((character) => getCharacterReferenceUrl(character))
+    .filter((value): value is string => Boolean(value));
+  const primaryCharacterReferenceUrl = selectedCharacterReferenceUrls[0] ?? '';
+  const requiresCharacterSelection = seriesCharacters.length > 0;
+  const canBatchGenerateKeyframes = !isJobRunning && (!requiresCharacterSelection || selectedCharacterReferenceUrls.length > 0);
   const keyframeMaxStart = Math.max(keyframeScenes.length - SCENE_WINDOW_SIZE, 0);
   const clipMaxStart = Math.max(clipScenes.length - SCENE_WINDOW_SIZE, 0);
   const visibleKeyframeScenes = keyframeScenes.slice(keyframeSceneCursor, keyframeSceneCursor + SCENE_WINDOW_SIZE);
@@ -405,7 +607,13 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
       step: 'clips' as const,
       title: '分镜视频',
       icon: <IconClip size={14} />,
-      ready: Boolean(episode?.scenes?.some((scene) => Boolean(scene.clips?.[0]?.media))),
+      ready: Boolean(
+        episode?.scenes?.some((scene) => {
+          const media = scene.clips?.[0]?.media;
+          if (!media) return false;
+          return !isPlaceholderClipMedia(media, getMediaUrl(media));
+        }),
+      ),
       running: runningStageId === 'stage-clip',
     },
     {
@@ -419,7 +627,16 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   ];
 
   return (
-    <main className="page">
+    <section className="page page-fluid" aria-busy={loadingEpisode || isJobRunning}>
+      <div className="page-actions-fixed">
+        <Link href={episode ? `/series/${episode.series.id}` : '/series'} className="btn btn-ghost">
+          <span className="btn-content">
+            <IconBack size={15} />
+            返回系列
+          </span>
+        </Link>
+      </div>
+
       <section className="card glass-card header-row">
         <div>
           <h1 className="title hero-title">
@@ -431,13 +648,13 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
             <span className="meta-pill">{stageItems.find((item) => item.id === currentStageId)?.title}</span>
           </div>
         </div>
-        <Link href={episode ? `/series/${episode.series.id}` : '/series'} className="btn btn-ghost">
-          <span className="btn-content">
-            <IconBack size={15} />
-            返回系列
-          </span>
-        </Link>
       </section>
+
+      {toastMessage ? (
+        <div className="studio-toast success" role="status" aria-live="polite">
+          {toastMessage}
+        </div>
+      ) : null}
 
       {error ? <p style={{ color: 'var(--danger)' }}>{error}</p> : null}
       {isJobRunning ? (
@@ -449,7 +666,14 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
             </span>
             <span className="meta-pill mono">{Math.round(jobProgress)}%</span>
           </div>
-          <div className="studio-progress-track">
+          <div
+            className="studio-progress-track"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(jobProgress)}
+            aria-label="当前任务进度"
+          >
             <div className="studio-progress-fill" style={{ width: `${jobProgress}%` }} />
           </div>
         </section>
@@ -472,7 +696,15 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
             ) : null}
           </div>
           {isJobRunning ? (
-            <div className="studio-progress-track" style={{ marginTop: 10 }}>
+            <div
+              className="studio-progress-track"
+              style={{ marginTop: 10 }}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(jobProgress)}
+              aria-label="轮询任务进度"
+            >
               <div className="studio-progress-fill" style={{ width: `${jobProgress}%` }} />
             </div>
           ) : null}
@@ -551,10 +783,15 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                     value={confirmedScript}
                     onChange={(e) => setConfirmedScript(e.target.value)}
                   />
-                  <button className="btn btn-primary" type="submit" style={{ marginTop: 8 }} disabled={isJobRunning}>
+                  <button
+                    className="btn btn-primary"
+                    type="submit"
+                    style={{ marginTop: 8 }}
+                    disabled={isJobRunning || confirmingScript}
+                  >
                     <span className="btn-content">
                       <IconStudio size={15} />
-                      确认脚本
+                      {confirmingScript ? '确认中...' : '确认脚本'}
                     </span>
                   </button>
                 </form>
@@ -581,8 +818,12 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
             <div className="studio-edit-pane">
               <button
                 className="btn btn-primary"
-                disabled={isJobRunning}
-                onClick={() => trigger(`/episodes/${id}/scenes/keyframes/generate`)}
+                disabled={!canBatchGenerateKeyframes}
+                onClick={() =>
+                  trigger(`/episodes/${id}/scenes/keyframes/generate`, {
+                    selectedCharacterIds: requiresCharacterSelection ? selectedCharacterIds : undefined,
+                  })
+                }
               >
                 <span className="btn-content">
                   <IconFrame size={15} />
@@ -590,8 +831,83 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                 </span>
               </button>
               <p className="muted" style={{ marginBottom: 0 }}>
-                左右切换分镜查看文本、关键帧与提示语。系统会强制生成不含字幕或文字的画面。
+                先选择角色参考图，再批量生成关键帧。参考图仅用于锁定角色身份，动作与服装会按分镜场景自动匹配。
               </p>
+              {requiresCharacterSelection && selectedCharacterReferenceUrls.length === 0 ? (
+                <p style={{ color: 'var(--danger)', marginBottom: 0 }}>
+                  请至少选择1个角色参考图后，再批量生成关键帧。
+                </p>
+              ) : null}
+            </div>
+
+            <div className="card" style={{ marginTop: 10 }}>
+              <p className="mono muted" style={{ marginTop: 0 }}>
+                角色参考图（仅锁定角色身份一致性）
+              </p>
+              {seriesCharacters.length > 0 ? (
+                <>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    多角色可多选。必须至少选择1个角色参考图，才能批量生成关键帧。系统不会照搬参考图动作或穿搭。
+                  </p>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: 10 }}>
+                    {seriesCharacters.map((character) => {
+                      const previewUrl = getCharacterReferenceUrl(character);
+                      const selected = selectedCharacterIds.includes(character.id);
+                      const disabledSelect = !previewUrl;
+                      return (
+                        <button
+                          type="button"
+                          className="card"
+                          key={character.id}
+                          disabled={disabledSelect}
+                          onClick={() => {
+                            setSelectedCharacterIds((prev) => {
+                              if (prev.includes(character.id)) {
+                                return prev.filter((idItem) => idItem !== character.id);
+                              }
+                              return [...prev, character.id];
+                            });
+                          }}
+                          style={{
+                            padding: 8,
+                            textAlign: 'left',
+                            borderColor: selected ? 'rgba(79, 140, 231, 0.65)' : undefined,
+                            boxShadow: selected ? '0 0 0 2px rgba(79, 140, 231, 0.18)' : undefined,
+                            cursor: disabledSelect ? 'not-allowed' : 'pointer',
+                            opacity: disabledSelect ? 0.7 : 1,
+                          }}
+                        >
+                          <p className="mono muted" style={{ marginTop: 0, marginBottom: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              readOnly
+                              style={{ marginRight: 6, verticalAlign: 'middle' }}
+                            />
+                            {character.name || '角色'}
+                          </p>
+                          {previewUrl ? (
+                            <div className="media-frame">
+                              <img src={previewUrl} alt={`${character.name || '角色'}参考图`} />
+                            </div>
+                          ) : (
+                            <div className="preview-empty">
+                              <p className="muted">无参考图</p>
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="muted" style={{ marginBottom: 0 }}>
+                    已选择 {selectedCharacterIds.length} 个角色参考图
+                  </p>
+                </>
+              ) : (
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  当前系列暂无可用角色参考图，请先在系列中确认角色形象后再生成关键帧。
+                </p>
+              )}
             </div>
 
             {keyframeScenes.length > 0 ? (
@@ -663,12 +979,12 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                         rows={4}
                         value={keyframePromptMap[scene.id] ?? ''}
                         onChange={(event) => setKeyframePromptMap((prev) => ({ ...prev, [scene.id]: event.target.value }))}
-                        placeholder="可编辑提示语后重新生成该分镜关键帧"
+                        placeholder="已预填场景一致性模板，可继续微调后重生成该分镜关键帧"
                       />
                       <button
                         className="btn btn-primary"
                         type="button"
-                        disabled={isJobRunning}
+                        disabled={isJobRunning || (seriesCharacters.length > 0 && !primaryCharacterReferenceUrl)}
                         onClick={() => regenerateKeyframe(scene.id, keyframePromptMap[scene.id])}
                       >
                         <span className="btn-content">
@@ -721,7 +1037,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                 </span>
               </button>
               <p className="muted" style={{ marginBottom: 0 }}>
-                左右切换分镜查看文本、视频与提示语。系统会强制生成不含字幕或文字的视频画面。
+                自动使用专业视频提示语生成器，统一生成 1080x1920 竖屏视频；左右切换分镜查看文本、视频与提示语。
               </p>
             </div>
 
@@ -770,45 +1086,50 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                 </div>
 
                 <div className="scene-card-grid">
-                  {visibleClipScenes.map((scene) => (
-                    <article className="card scene-card" key={scene.id}>
-                      <p style={{ marginTop: 0 }}>
-                        <strong>分镜 {scene.sceneIndex}：</strong>
-                        {scene.scriptText}
-                      </p>
-                      {scene.clips[0]?.media && getMediaUrl(scene.clips[0].media) ? (
-                        <div className="media-frame">
-                          <video src={getMediaUrl(scene.clips[0].media)} controls playsInline preload="metadata" />
-                        </div>
-                      ) : (
-                        <div className="preview-empty">
-                          <p className="muted">暂无视频分片</p>
-                        </div>
-                      )}
-                      <label className="mono muted" htmlFor={`clip-prompt-${scene.id}`}>
-                        视频提示语
-                      </label>
-                      <textarea
-                        id={`clip-prompt-${scene.id}`}
-                        className="textarea"
-                        rows={4}
-                        value={clipPromptMap[scene.id] ?? ''}
-                        onChange={(event) => setClipPromptMap((prev) => ({ ...prev, [scene.id]: event.target.value }))}
-                        placeholder="可编辑提示语后重新生成该分镜视频"
-                      />
-                      <button
-                        className="btn btn-primary"
-                        type="button"
-                        disabled={isJobRunning}
-                        onClick={() => regenerateClip(scene.id, clipPromptMap[scene.id])}
-                      >
-                        <span className="btn-content">
-                          <IconSearch size={15} />
-                          优化并重生成视频
-                        </span>
-                      </button>
-                    </article>
-                  ))}
+                  {visibleClipScenes.map((scene) => {
+                    const clipMedia = scene.clips[0]?.media;
+                    const clipUrl = getMediaUrl(clipMedia);
+                    const isPlaceholderClip = isPlaceholderClipMedia(clipMedia, clipUrl);
+                    return (
+                      <article className="card scene-card" key={scene.id}>
+                        <p style={{ marginTop: 0 }}>
+                          <strong>分镜 {scene.sceneIndex}：</strong>
+                          {scene.scriptText}
+                        </p>
+                        {clipMedia && clipUrl && !isPlaceholderClip ? (
+                          <div className="media-frame">
+                            <video src={clipUrl} controls playsInline preload="metadata" />
+                          </div>
+                        ) : (
+                          <div className="preview-empty">
+                            <p className="muted">{isPlaceholderClip ? '该分镜生成失败，请优化提示语后重生成' : '暂无视频分片'}</p>
+                          </div>
+                        )}
+                        <label className="mono muted" htmlFor={`clip-prompt-${scene.id}`}>
+                          视频提示语
+                        </label>
+                        <textarea
+                          id={`clip-prompt-${scene.id}`}
+                          className="textarea"
+                          rows={4}
+                          value={clipPromptMap[scene.id] ?? ''}
+                          onChange={(event) => setClipPromptMap((prev) => ({ ...prev, [scene.id]: event.target.value }))}
+                          placeholder="可编辑提示语后重新生成该分镜视频"
+                        />
+                        <button
+                          className="btn btn-primary"
+                          type="button"
+                          disabled={isJobRunning}
+                          onClick={() => regenerateClip(scene.id, clipPromptMap[scene.id])}
+                        >
+                          <span className="btn-content">
+                            <IconSearch size={15} />
+                            优化并重生成视频
+                          </span>
+                        </button>
+                      </article>
+                    );
+                  })}
                 </div>
 
                 {clipMaxStart > 0 ? (
@@ -896,6 +1217,6 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
           </article>
         ) : null}
       </section>
-    </main>
+    </section>
   );
 }
