@@ -1,5 +1,11 @@
 import { EpisodeStatus, JobType, MediaType } from '@prisma/client';
-import { Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { EpisodesService } from '../episodes/episodes.service';
 import { JobsService } from '../jobs/jobs.service';
@@ -8,6 +14,9 @@ import { ModelGatewayService } from '../model-gateway/model-gateway.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { GenerateClipsDto } from './dto/generate-clips.dto';
 import { UpdateClipDto } from './dto/update-clip.dto';
+import { GenerateClipPromptsDto } from './dto/generate-clip-prompts.dto';
+import { UpdateClipPromptDto } from './dto/update-clip-prompt.dto';
+import { ConfirmClipPromptsDto } from './dto/confirm-clip-prompts.dto';
 
 @Injectable()
 export class ClipsService {
@@ -24,7 +33,18 @@ export class ClipsService {
   ) {}
 
   async enqueueGenerate(episodeId: string, userId: string, dto: GenerateClipsDto) {
-    await this.episodesService.getEpisode(episodeId);
+    const episode = await this.episodesService.getEpisode(episodeId);
+    if (episode.scenes.length === 0) {
+      throw new BadRequestException('暂无分镜，请先完成脚本与关键帧阶段');
+    }
+    const pendingPromptScene = episode.scenes.find(
+      (scene) => !scene.clipPromptConfirmed || !scene.clipPrompt?.trim(),
+    );
+    if (pendingPromptScene) {
+      throw new BadRequestException(
+        `请先确认全部分镜视频提示语（分镜${pendingPromptScene.sceneIndex}未确认）`,
+      );
+    }
     return this.jobsService.createAndEnqueue({
       type: JobType.CLIP_GENERATION,
       provider: dto.provider ?? 'doubao',
@@ -34,12 +54,278 @@ export class ClipsService {
     });
   }
 
+  async generateClipPrompts(
+    episodeId: string,
+    userId: string,
+    dto: GenerateClipPromptsDto,
+  ) {
+    const episode = await this.prisma.episode.findUnique({
+      where: { id: episodeId },
+      include: {
+        series: {
+          include: {
+            characters: {
+              where: { isConfirmed: true },
+              orderBy: { sortOrder: 'asc' },
+              include: { imageAsset: true },
+            },
+          },
+        },
+        scenes: {
+          orderBy: { sceneIndex: 'asc' },
+          include: {
+            keyframes: {
+              orderBy: { version: 'desc' },
+              take: 1,
+              include: { media: true },
+            },
+          },
+        },
+      },
+    });
+    if (!episode) {
+      throw new NotFoundException('Episode not found');
+    }
+    if (episode.scenes.length === 0) {
+      throw new BadRequestException('暂无分镜，请先完成脚本阶段');
+    }
+
+    const forceRegenerate = dto.forceRegenerate ?? false;
+    const characterContext = await this.buildSeriesCharacterContext(
+      episode.series.characterProfile,
+      episode.series.characters,
+    );
+
+    const updatedScenes = [];
+    for (const scene of episode.scenes) {
+      const hasSavedPrompt = Boolean(scene.clipPrompt?.trim());
+      if (!forceRegenerate && hasSavedPrompt) {
+        updatedScenes.push(scene);
+        continue;
+      }
+
+      const keyframe = scene.keyframes[0];
+      const keyframeImageReference = keyframe
+        ? await this.resolveSceneImageReference(keyframe.media)
+        : undefined;
+      const generatedPrompt = await this.modelGatewayService.generateVideoPrompt({
+        style: episode.series.style,
+        sceneText: scene.scriptText,
+        characterConsistency: characterContext.consistencyText,
+        sceneIndex: scene.sceneIndex,
+        sceneTotal: episode.scenes.length,
+        keyframePrompt: keyframe?.prompt ?? undefined,
+        keyframeImageReference: keyframeImageReference
+          ? this.describeReferenceForPrompt(keyframeImageReference)
+          : undefined,
+      });
+      const normalizedPrompt = this.ensureNoTextConstraint(
+        this.sanitizeClipPrompt(generatedPrompt),
+      );
+      const saved = await this.prisma.storyboardScene.update({
+        where: { id: scene.id },
+        data: {
+          clipPrompt: normalizedPrompt,
+          clipPromptConfirmed: false,
+        },
+      });
+      updatedScenes.push(saved);
+    }
+
+    await this.auditService.log(
+      userId,
+      'CLIP_PROMPTS_GENERATED',
+      'storyboard_scenes',
+      episodeId,
+      {
+        episodeId,
+        sceneCount: updatedScenes.length,
+        forceRegenerate,
+      },
+    );
+
+    return {
+      scenes: updatedScenes
+        .sort((a, b) => a.sceneIndex - b.sceneIndex)
+        .map((scene) => ({
+          id: scene.id,
+          sceneIndex: scene.sceneIndex,
+          scriptText: scene.scriptText,
+          clipPrompt: scene.clipPrompt,
+          clipPromptConfirmed: scene.clipPromptConfirmed,
+        })),
+    };
+  }
+
+  async updateClipPrompt(sceneId: string, userId: string, dto: UpdateClipPromptDto) {
+    const scene = await this.prisma.storyboardScene.findUnique({
+      where: { id: sceneId },
+      include: {
+        episode: {
+          include: {
+            scenes: { orderBy: { sceneIndex: 'asc' } },
+            series: {
+              include: {
+                characters: {
+                  where: { isConfirmed: true },
+                  orderBy: { sortOrder: 'asc' },
+                  include: { imageAsset: true },
+                },
+              },
+            },
+          },
+        },
+        keyframes: {
+          orderBy: { version: 'desc' },
+          take: 1,
+          include: { media: true },
+        },
+      },
+    });
+    if (!scene) {
+      throw new NotFoundException('Scene not found');
+    }
+
+    const regenerate = dto.regenerate === true;
+    let prompt = '';
+    if (regenerate) {
+      const characterContext = await this.buildSeriesCharacterContext(
+        scene.episode.series.characterProfile,
+        scene.episode.series.characters,
+      );
+      const keyframe = scene.keyframes[0];
+      const keyframeImageReference = keyframe
+        ? await this.resolveSceneImageReference(keyframe.media)
+        : undefined;
+      prompt = await this.modelGatewayService.generateVideoPrompt({
+        style: scene.episode.series.style,
+        sceneText: scene.scriptText,
+        characterConsistency: characterContext.consistencyText,
+        sceneIndex: scene.sceneIndex,
+        sceneTotal: scene.episode.scenes.length,
+        keyframePrompt: keyframe?.prompt ?? undefined,
+        keyframeImageReference: keyframeImageReference
+          ? this.describeReferenceForPrompt(keyframeImageReference)
+          : undefined,
+      });
+      prompt = this.ensureNoTextConstraint(this.sanitizeClipPrompt(prompt));
+    } else {
+      const normalized = this.ensureNoTextConstraint(
+        this.sanitizeClipPrompt(dto.prompt?.trim() || ''),
+      );
+      if (!normalized) {
+        throw new BadRequestException('视频提示语不能为空');
+      }
+      prompt = normalized;
+    }
+
+    const updated = await this.prisma.storyboardScene.update({
+      where: { id: sceneId },
+      data: {
+        clipPrompt: prompt,
+        clipPromptConfirmed: false,
+      },
+    });
+
+    await this.auditService.log(
+      userId,
+      'CLIP_PROMPT_UPDATED',
+      'storyboard_scenes',
+      sceneId,
+      {
+        sceneId,
+        episodeId: scene.episodeId,
+        regenerate,
+      },
+    );
+
+    return {
+      id: updated.id,
+      sceneIndex: updated.sceneIndex,
+      scriptText: updated.scriptText,
+      clipPrompt: updated.clipPrompt,
+      clipPromptConfirmed: updated.clipPromptConfirmed,
+    };
+  }
+
+  async confirmClipPrompts(
+    episodeId: string,
+    userId: string,
+    dto: ConfirmClipPromptsDto,
+  ) {
+    const scenes = await this.prisma.storyboardScene.findMany({
+      where: { episodeId },
+      orderBy: { sceneIndex: 'asc' },
+    });
+    if (scenes.length === 0) {
+      throw new BadRequestException('暂无分镜，请先完成脚本阶段');
+    }
+
+    const sceneIdSet = new Set(scenes.map((item) => item.id));
+    const promptInputMap = new Map<string, string>();
+    for (const item of dto.prompts) {
+      if (!sceneIdSet.has(item.sceneId)) {
+        throw new BadRequestException(`无效分镜ID：${item.sceneId}`);
+      }
+      const normalized = this.ensureNoTextConstraint(
+        this.sanitizeClipPrompt(item.prompt?.trim() || ''),
+      );
+      if (!normalized) {
+        throw new BadRequestException('存在空的视频提示语，请补充后再确认');
+      }
+      promptInputMap.set(item.sceneId, normalized);
+    }
+
+    const updates = scenes.map((scene) => {
+      const mergedPrompt =
+        promptInputMap.get(scene.id) ??
+        this.ensureNoTextConstraint(
+          this.sanitizeClipPrompt(scene.clipPrompt?.trim() || ''),
+        );
+      if (!mergedPrompt) {
+        throw new BadRequestException(`分镜 ${scene.sceneIndex} 缺少视频提示语`);
+      }
+      return this.prisma.storyboardScene.update({
+        where: { id: scene.id },
+        data: {
+          clipPrompt: mergedPrompt,
+          clipPromptConfirmed: true,
+        },
+      });
+    });
+
+    const confirmedScenes = await this.prisma.$transaction(updates);
+    await this.auditService.log(
+      userId,
+      'CLIP_PROMPTS_CONFIRMED',
+      'storyboard_scenes',
+      episodeId,
+      {
+        episodeId,
+        sceneCount: confirmedScenes.length,
+      },
+    );
+
+    return {
+      scenes: confirmedScenes.map((scene) => ({
+        id: scene.id,
+        sceneIndex: scene.sceneIndex,
+        scriptText: scene.scriptText,
+        clipPrompt: scene.clipPrompt,
+        clipPromptConfirmed: scene.clipPromptConfirmed,
+      })),
+    };
+  }
+
   async regenerate(sceneId: string, userId: string, dto: UpdateClipDto) {
     const scene = await this.prisma.storyboardScene.findUnique({
       where: { id: sceneId },
       include: {
         episode: {
           include: {
+            scenes: {
+              select: { id: true },
+            },
             series: {
               include: {
                 characters: {
@@ -67,18 +353,33 @@ export class ClipsService {
       scene.episode.series.characterProfile,
       scene.episode.series.characters,
     );
-    const keyframeImageUrl =
+    let keyframeImageUrl = this.pickModelReachableUrl(
       keyframe.media.bucket === 'external'
         ? keyframe.media.objectKey
-        : (await this.mediaService.getPresignedReadUrl(keyframe.media.id)).url;
-    const professionalPrompt =
-      dto.prompt?.trim() ||
+        : this.mediaService.getPublicObjectUrl(
+            keyframe.media.bucket,
+            keyframe.media.objectKey,
+          ),
+    );
+    if (!keyframeImageUrl) {
+      keyframeImageUrl = await this.mediaService.getInlineDataUrl(keyframe.media.id);
+    }
+    const keyframePrompt = scene.keyframes[0]?.prompt ?? undefined;
+    const basePrompt =
+      this.sanitizeClipPrompt(dto.prompt?.trim() || '') ||
+      (scene.clipPromptConfirmed ? this.sanitizeClipPrompt(scene.clipPrompt) : '') ||
       (await this.modelGatewayService.generateVideoPrompt({
         style: scene.episode.series.style,
         sceneText: scene.scriptText,
         characterConsistency: characterContext.consistencyText,
+        sceneIndex: scene.sceneIndex,
+        sceneTotal: scene.episode.scenes?.length,
+        keyframePrompt,
+        keyframeImageReference: keyframeImageUrl
+          ? this.describeReferenceForPrompt(keyframeImageUrl)
+          : undefined,
       }));
-    const prompt = this.withNoTextConstraint(professionalPrompt);
+    const prompt = this.ensureNoTextConstraint(this.sanitizeClipPrompt(basePrompt));
     let generatedVideoUrl: string | undefined;
     const provider = dto.provider ?? 'doubao';
     const providerCandidates: Array<'doubao' | 'seeddance'> =
@@ -91,7 +392,7 @@ export class ClipsService {
         const result = await this.modelGatewayService.generateVideo({
           provider: currentProvider,
           prompt,
-          imageUrl: keyframeImageUrl,
+          imageUrl: keyframeImageUrl ?? undefined,
           durationSec: dto.durationSec ?? scene.durationSec,
           width: 1080,
           height: 1920,
@@ -131,6 +432,14 @@ export class ClipsService {
       include: { media: true },
     });
 
+    await this.prisma.storyboardScene.update({
+      where: { id: sceneId },
+      data: {
+        clipPrompt: prompt,
+        clipPromptConfirmed: true,
+      },
+    });
+
     await this.episodesService.updateStatus(scene.episodeId, EpisodeStatus.CLIPPED);
     await this.auditService.log(userId, 'CLIP_REGENERATED', 'scene_clips', clip.id, {
       sceneId,
@@ -160,7 +469,7 @@ export class ClipsService {
       detailLines.push(`- ${character.name}：${character.profileText}`);
       const imageUrl = await this.resolveCharacterImageUrl(character);
       if (imageUrl) {
-        detailLines.push(`  参考图：${imageUrl}`);
+        detailLines.push(`  参考图：${this.describeReferenceForPrompt(imageUrl)}`);
       }
     }
 
@@ -189,6 +498,12 @@ export class ClipsService {
           return externalObjectUrl;
         }
       }
+      const publicObjectUrl = this.pickModelReachableUrl(
+        this.mediaService.getPublicObjectUrl(character.imageAsset.bucket, character.imageAsset.objectKey),
+      );
+      if (publicObjectUrl) {
+        return publicObjectUrl;
+      }
       try {
         const signed = await this.mediaService.getPresignedReadUrl(character.imageAsset.id);
         const signedUrl = this.pickModelReachableUrl(signed.url);
@@ -198,8 +513,45 @@ export class ClipsService {
       } catch {
         // ignore and fallback to referenceImageUrl
       }
+      const inlineDataUrl = await this.mediaService.getInlineDataUrl(character.imageAsset.id);
+      if (inlineDataUrl) {
+        return inlineDataUrl;
+      }
     }
-    return character.referenceImageUrl ?? undefined;
+    return this.pickModelReachableUrl(character.referenceImageUrl) ?? undefined;
+  }
+
+  private async resolveSceneImageReference(media?: {
+    id: string;
+    bucket: string;
+    objectKey: string;
+  } | null) {
+    if (!media) return undefined;
+    const reachable =
+      this.pickModelReachableUrl(
+        media.bucket === 'external'
+          ? media.objectKey
+          : this.mediaService.getPublicObjectUrl(media.bucket, media.objectKey),
+      ) ?? undefined;
+    if (reachable) return reachable;
+    return (await this.mediaService.getInlineDataUrl(media.id)) ?? undefined;
+  }
+
+  private sanitizeClipPrompt(prompt?: string | null) {
+    return (prompt ?? '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+
+  private ensureNoTextConstraint(prompt: string) {
+    if (!prompt) return '';
+    if (prompt.includes('画面约束：')) {
+      return prompt;
+    }
+    return this.withNoTextConstraint(prompt);
   }
 
   private withNoTextConstraint(prompt: string) {
@@ -243,5 +595,12 @@ export class ClipsService {
     if (/^192\.168\./.test(hostname)) return false;
     if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)) return false;
     return true;
+  }
+
+  private describeReferenceForPrompt(referenceUrl: string) {
+    if (referenceUrl.startsWith('data:')) {
+      return '内联参考图（非公开URL）';
+    }
+    return referenceUrl;
   }
 }

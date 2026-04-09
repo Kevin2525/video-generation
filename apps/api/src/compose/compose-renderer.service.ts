@@ -5,13 +5,14 @@ import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { normalizeFfmpegSpawnError, resolveFfmpegBin } from '../common/ffmpeg/ffmpeg-bin';
 
 @Injectable()
 export class ComposeRendererService {
   private readonly ffmpegBin: string;
 
   constructor(configService: ConfigService) {
-    this.ffmpegBin = configService.get<string>('FFMPEG_BIN', 'ffmpeg');
+    this.ffmpegBin = resolveFfmpegBin(configService);
   }
 
   async compose(clipUrls: string[], narrationUrl?: string): Promise<{ outputPath: string; workDir: string }> {
@@ -89,7 +90,9 @@ export class ComposeRendererService {
       child.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
       });
-      child.on('error', reject);
+      child.on('error', (error) => {
+        reject(normalizeFfmpegSpawnError(error, this.ffmpegBin));
+      });
       child.on('close', (code) => {
         if (code === 0) {
           resolve();

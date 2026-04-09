@@ -1,20 +1,25 @@
-import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import axios from 'axios';
-import { spawn } from 'child_process';
-import { homedir } from 'os';
-import { join } from 'path';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+} from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
+import axios from "axios";
+import { spawn } from "child_process";
+import { homedir } from "os";
+import { join } from "path";
 import {
   AsrInput,
   GenerateImageInput,
   GenerateImageResult,
+  GenerateKeyframePromptInput,
   GenerateVideoPromptInput,
   GenerateSeriesFrameworkInput,
   GenerateSeriesFrameworkResult,
   GenerateVideoInput,
   RewriteScriptInput,
   TtsInput,
-} from './types/model-gateway.types';
+} from "./types/model-gateway.types";
 
 @Injectable()
 export class ModelGatewayService {
@@ -25,29 +30,29 @@ export class ModelGatewayService {
   constructor(private readonly configService: ConfigService) {}
 
   async rewriteScript(input: RewriteScriptInput) {
-    const endpoint = this.configService.get<string>('DOUBAO_TEXT_ENDPOINT');
-    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    const endpoint = this.configService.get<string>("DOUBAO_TEXT_ENDPOINT");
+    const apiKey = this.configService.get<string>("DOUBAO_API_KEY");
     if (!endpoint || !apiKey) {
-      const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
+      const missing = ["DOUBAO_API_KEY", "DOUBAO_TEXT_ENDPOINT"].filter(
         (key) => !this.configService.get<string>(key),
       );
       this.logger.warn(
-        `Script rewrite fallback enabled because env is missing: ${missing.join(', ')}`,
+        `Script rewrite fallback enabled because env is missing: ${missing.join(", ")}`,
       );
       return this.buildLocalScriptRewrite(input);
     }
 
     const prompt = [
-      '请把原始文案改写成短视频口播脚本，要求保留核心主题并提升感染力。',
-      '输出格式要求：',
-      '1) 第一行是一句引导语（例如“留一段话，给正在长大的你”）；',
-      '2) 中间 6-10 行使用“主题词｜一句话表达”的格式；',
-      '3) 最后一行是收束金句；',
-      '4) 不要使用 Markdown 列表符号。',
+      "请把原始文案改写成短视频口播脚本，要求保留核心主题并提升感染力。",
+      "输出格式要求：",
+      "1) 第一行是一句引导语（例如“留一段话，给正在长大的你”）；",
+      "2) 中间 6-10 行使用“主题词｜一句话表达”的格式；",
+      "3) 最后一行是收束金句；",
+      "4) 不要使用 Markdown 列表符号。",
       `视频风格: ${input.style}`,
       `角色设定: ${input.characterProfile}`,
       `原始文案: ${input.sourceText}`,
-    ].join('\n');
+    ].join("\n");
 
     try {
       const response = this.isEndpointId(endpoint)
@@ -63,13 +68,15 @@ export class ModelGatewayService {
 
       const text = this.pickText(response.data);
       if (!text) {
-        throw new Error('Doubao text response missing rewritten text');
+        throw new Error("Doubao text response missing rewritten text");
       }
 
       return text;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`Doubao script rewrite failed, using local fallback: ${message}`);
+      this.logger.warn(
+        `Doubao script rewrite failed, using local fallback: ${message}`,
+      );
       return this.buildLocalScriptRewrite(input);
     }
   }
@@ -77,28 +84,30 @@ export class ModelGatewayService {
   async generateSeriesFramework(
     input: GenerateSeriesFrameworkInput,
   ): Promise<GenerateSeriesFrameworkResult> {
-    const endpoint = this.configService.get<string>('DOUBAO_TEXT_ENDPOINT');
-    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    const endpoint = this.configService.get<string>("DOUBAO_TEXT_ENDPOINT");
+    const apiKey = this.configService.get<string>("DOUBAO_API_KEY");
     if (!endpoint || !apiKey) {
-      const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
+      const missing = ["DOUBAO_API_KEY", "DOUBAO_TEXT_ENDPOINT"].filter(
         (key) => !this.configService.get<string>(key),
       );
-      throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
+      throw new InternalServerErrorException(
+        `Missing env: ${missing.join(", ")}`,
+      );
     }
 
     const prompt = [
-      '你是短视频系列策划助手。',
-      '根据用户关键词，生成“视频风格”和“系列描述”。',
-      '输出要求：只输出 JSON，不要输出额外文字。',
+      "你是短视频系列策划助手。",
+      "根据用户关键词，生成“视频风格”和“系列描述”。",
+      "输出要求：只输出 JSON，不要输出额外文字。",
       'JSON Schema: {"style":"...","description":"..."}',
-      'style 要求：20-60字，偏视觉与节奏描述。',
-      'description 要求：50-140字，描述系列主题、角色关系和内容方向。',
-      `关键词: ${input.keywords.join('、')}`,
-      input.title ? `系列标题: ${input.title}` : '',
-      input.characterHints ? `角色线索: ${input.characterHints}` : '',
+      "style 要求：20-60字，偏视觉与节奏描述。",
+      "description 要求：50-140字，描述系列主题、角色关系和内容方向。",
+      `关键词: ${input.keywords.join("、")}`,
+      input.title ? `系列标题: ${input.title}` : "",
+      input.characterHints ? `角色线索: ${input.characterHints}` : "",
     ]
       .filter(Boolean)
-      .join('\n');
+      .join("\n");
 
     try {
       const response = this.isEndpointId(endpoint)
@@ -114,46 +123,59 @@ export class ModelGatewayService {
 
       const text = this.pickText(response.data);
       if (!text) {
-        throw new Error('Doubao text response missing content');
+        throw new Error("Doubao text response missing content");
       }
 
       const parsed = this.parseSeriesFrameworkText(text);
       if (!parsed.style || !parsed.description) {
-        throw new Error('Doubao framework response missing style or description');
+        throw new Error(
+          "Doubao framework response missing style or description",
+        );
       }
 
       return {
         style: parsed.style,
         description: parsed.description,
-        provider: 'doubao',
+        provider: "doubao",
         raw: response.data,
       };
     } catch (error) {
       const message = this.formatProviderError(error);
-      throw new InternalServerErrorException(`Doubao framework generation failed: ${message}`);
+      throw new InternalServerErrorException(
+        `Doubao framework generation failed: ${message}`,
+      );
     }
   }
 
   async generateVideoPrompt(input: GenerateVideoPromptInput) {
-    const endpoint = this.configService.get<string>('DOUBAO_TEXT_ENDPOINT');
-    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+    const endpoint = this.configService.get<string>("DOUBAO_TEXT_ENDPOINT");
+    const apiKey = this.configService.get<string>("DOUBAO_API_KEY");
     if (!endpoint || !apiKey) {
       return this.buildProfessionalVideoPrompt(input);
     }
 
     const prompt = [
-      '你是专业视频提示语生成器（video prompt skill）。',
-      '请把分镜文案转换为可用于文生视频模型的高质量提示语。',
-      '要求：',
-      '1) 一行输出，不要 JSON，不要 Markdown；',
-      '2) 明确主体动作、场景环境、光线、镜头语言、质感与情绪；',
-      '3) 保持角色主体一致，但服装与妆造可随场景变化；',
-      '4) 结果必须适配 1080x1920 竖屏；',
-      '5) 禁止出现任何文字、字幕、logo、水印相关描述。',
+      "你是专业视频提示语生成器（video prompt skill）。",
+      "请把分镜文案转换为可用于文生视频模型的高质量提示语。",
+      "要求：",
+      "1) 一行输出，不要 JSON，不要 Markdown；",
+      "2) 明确主体动作、场景环境、光线、镜头语言、质感与情绪；",
+      "3) 保持角色主体一致，但服装与妆造可随场景变化；",
+      "4) 结果必须适配 1080x1920 竖屏；",
+      "5) 禁止出现任何文字、字幕、logo、水印相关描述。",
       `视频风格: ${input.style}`,
+      input.sceneIndex && input.sceneTotal
+        ? `分镜序号: 第${input.sceneIndex}镜 / 共${input.sceneTotal}镜`
+        : "",
       `角色一致性约束: ${input.characterConsistency}`,
       `分镜文案: ${input.sceneText}`,
-    ].join('\n');
+      input.keyframePrompt
+        ? `关键帧提示语(静态参考): ${input.keyframePrompt}`
+        : "",
+      input.keyframeImageReference
+        ? `关键帧图片参考: ${input.keyframeImageReference}`
+        : "",
+    ].join("\n");
 
     try {
       const response = this.isEndpointId(endpoint)
@@ -169,109 +191,215 @@ export class ModelGatewayService {
 
       const text = this.pickText(response.data);
       if (!text) {
-        throw new Error('video prompt response missing text');
+        throw new Error("video prompt response missing text");
       }
       return text.trim();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`Video prompt generation failed, using local fallback: ${message}`);
+      this.logger.warn(
+        `Video prompt generation failed, using local fallback: ${message}`,
+      );
       return this.buildProfessionalVideoPrompt(input);
     }
   }
 
-  validateScriptGenerationConfig() {
-    const missing = ['DOUBAO_API_KEY', 'DOUBAO_TEXT_ENDPOINT'].filter(
-      (key) => !this.configService.get<string>(key),
-    );
-    if (missing.length > 0) {
-      throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
-    }
-  }
-
-  async generateImage(input: GenerateImageInput): Promise<GenerateImageResult> {
-    const imageProvider = (input.provider ?? this.configService.get<string>('IMAGE_PROVIDER') ?? 'doubao').toLowerCase();
-    const strictProvider = input.strictProvider === true;
-
-    if (imageProvider === 'infsh') {
-      const infshResult = await this.tryGenerateImageWithInfsh(input);
-      if (infshResult) {
-        return infshResult;
-      }
-      if (strictProvider) {
-        throw new InternalServerErrorException('Infsh image generation failed');
-      }
-    }
-
-    const endpoint = this.configService.get<string>('DOUBAO_IMAGE_ENDPOINT');
-    const apiKey = this.configService.get<string>('DOUBAO_API_KEY');
+  async generateKeyframePrompt(input: GenerateKeyframePromptInput) {
+    const endpoint = this.configService.get<string>("DOUBAO_TEXT_ENDPOINT");
+    const apiKey = this.configService.get<string>("DOUBAO_API_KEY");
     if (!endpoint || !apiKey) {
-      if (strictProvider) {
-        const missing = ['DOUBAO_API_KEY', 'DOUBAO_IMAGE_ENDPOINT'].filter(
-          (key) => !this.configService.get<string>(key),
-        );
-        throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
-      }
-      this.logger.warn('DOUBAO_IMAGE_ENDPOINT or DOUBAO_API_KEY missing, using placeholder image fallback');
-      return {
-        imageUrl: this.buildPlaceholderImageUrl(input.prompt),
-        raw: { fallback: true, provider: 'fallback' },
-        provider: 'fallback',
-      };
+      return this.buildProfessionalKeyframePrompt(input);
     }
+
+    const prompt = [
+      "你是短视频资深导演，负责把分镜文案转成可用于文生图模型的关键帧提示语。",
+      "输出要求：",
+      "1) 直接输出提示语正文，不要 JSON，不要 Markdown；",
+      "2) 重点包含镜头语言、场景光线、人物动作与情绪；",
+      "3) 角色身份与参考角色保持一致，但服装妆造可按场景变化；",
+      "4) 必须适配 1080x1920 竖屏关键帧；",
+      "5) 画面中禁止任何字幕、文字、logo、水印或可读字符。",
+      `视频风格: ${input.style}`,
+      `分镜序号: 第${input.sceneIndex}镜 / 共${input.sceneTotal}镜`,
+      `角色一致性约束: ${input.characterConsistency}`,
+      `分镜文案: ${input.sceneText}`,
+    ].join("\n");
 
     try {
       const response = this.isEndpointId(endpoint)
-        ? await this.callDoubaoImageByEndpointId(endpoint, apiKey, input.prompt, input.referenceImageUrl)
+        ? await this.callDoubaoByEndpointId(endpoint, apiKey, prompt)
         : await axios.post(
             endpoint,
-            {
-              prompt: input.prompt,
-              referenceImageUrl: input.referenceImageUrl,
-            },
+            { prompt },
             {
               headers: { Authorization: `Bearer ${apiKey}` },
               timeout: this.modelHttpTimeoutMs(),
             },
           );
 
-      const imageUrl = this.pickUrl(response.data, ['imageUrl', 'image_url', 'url']);
-      if (!imageUrl) {
-        throw new Error('Doubao image response missing image url');
+      const text = this.pickText(response.data);
+      if (!text) {
+        throw new Error("keyframe prompt response missing text");
       }
-
-      return { imageUrl, raw: { ...((response.data as object) ?? {}), provider: 'doubao' }, provider: 'doubao' };
+      return text.trim();
     } catch (error) {
-      const message = this.formatProviderError(error);
-      if (strictProvider) {
-        if (message.includes('image generation is only supported by certain models')) {
-          throw new InternalServerErrorException(
-            'Doubao image generation failed: DOUBAO_IMAGE_ENDPOINT 不是图像模型 Endpoint，请切换为豆包文生图模型的 Endpoint ID',
-          );
-        }
-        throw new InternalServerErrorException(`Doubao image generation failed: ${message}`);
-      }
-      this.logger.warn(`Doubao image generation failed, using placeholder fallback: ${message}`);
-      return {
-        imageUrl: this.buildPlaceholderImageUrl(input.prompt),
-        raw: { fallback: true, message, provider: 'fallback' },
-        provider: 'fallback',
-      };
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        `Keyframe prompt generation failed, using local fallback: ${message}`,
+      );
+      return this.buildProfessionalKeyframePrompt(input);
     }
   }
 
-  async generateVideo(input: GenerateVideoInput) {
-    const provider = input.provider ?? 'doubao';
-    const isSeedDance = provider === 'seeddance';
-    const endpoint = this.configService.get<string>(
-      isSeedDance ? 'SEEDDANCE_VIDEO_ENDPOINT' : 'DOUBAO_VIDEO_ENDPOINT',
+  validateScriptGenerationConfig() {
+    const missing = ["DOUBAO_API_KEY", "DOUBAO_TEXT_ENDPOINT"].filter(
+      (key) => !this.configService.get<string>(key),
     );
-    const apiKey = this.configService.get<string>(isSeedDance ? 'SEEDDANCE_API_KEY' : 'DOUBAO_API_KEY');
+    if (missing.length > 0) {
+      throw new InternalServerErrorException(
+        `Missing env: ${missing.join(", ")}`,
+      );
+    }
+  }
+
+  async generateImage(input: GenerateImageInput): Promise<GenerateImageResult> {
+    const imageProvider = (
+      input.provider ??
+      this.configService.get<string>("IMAGE_PROVIDER") ??
+      "doubao"
+    ).toLowerCase();
+    const strictProvider = input.strictProvider === true;
+
+    if (imageProvider === "infsh") {
+      const infshResult = await this.tryGenerateImageWithInfsh(input);
+      if (infshResult) {
+        return infshResult;
+      }
+      if (strictProvider) {
+        throw new InternalServerErrorException("Infsh image generation failed");
+      }
+    }
+
+    const endpoint = this.configService.get<string>("DOUBAO_IMAGE_ENDPOINT");
+    const apiKey = this.configService.get<string>("DOUBAO_API_KEY");
+    if (!endpoint || !apiKey) {
+      if (strictProvider) {
+        const missing = ["DOUBAO_API_KEY", "DOUBAO_IMAGE_ENDPOINT"].filter(
+          (key) => !this.configService.get<string>(key),
+        );
+        throw new InternalServerErrorException(
+          `Missing env: ${missing.join(", ")}`,
+        );
+      }
+      this.logger.warn(
+        "DOUBAO_IMAGE_ENDPOINT or DOUBAO_API_KEY missing, using placeholder image fallback",
+      );
+      return {
+        imageUrl: this.buildPlaceholderImageUrl(input.prompt),
+        raw: { fallback: true, provider: "fallback" },
+        provider: "fallback",
+      };
+    }
+
+    const imageTimeoutMs = this.imageHttpTimeoutMs();
+    const maxRetries = this.imageGenerateMaxRetries();
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+      try {
+        const response = this.isEndpointId(endpoint)
+          ? await this.callDoubaoImageByEndpointId(
+              endpoint,
+              apiKey,
+              input.prompt,
+              input.referenceImageUrl,
+              imageTimeoutMs,
+            )
+          : await axios.post(
+              endpoint,
+              {
+                prompt: input.prompt,
+                referenceImageUrl: input.referenceImageUrl,
+              },
+              {
+                headers: { Authorization: `Bearer ${apiKey}` },
+                timeout: imageTimeoutMs,
+              },
+            );
+
+        const imageUrl = this.pickUrl(response.data, [
+          "imageUrl",
+          "image_url",
+          "url",
+        ]);
+        if (!imageUrl) {
+          throw new Error("Doubao image response missing image url");
+        }
+
+        return {
+          imageUrl,
+          raw: { ...((response.data as object) ?? {}), provider: "doubao" },
+          provider: "doubao",
+        };
+      } catch (error) {
+        lastError = error;
+        const shouldRetry = this.shouldRetryImageError(error);
+        if (!shouldRetry || attempt >= maxRetries) {
+          break;
+        }
+        const waitMs = this.imageRetryBackoffMs(attempt);
+        const reason = this.formatProviderError(error);
+        this.logger.warn(
+          `Doubao image generation attempt ${attempt}/${maxRetries} failed, retrying in ${waitMs}ms: ${reason}`,
+        );
+        await this.sleep(waitMs);
+      }
+    }
+
+    const message = this.formatProviderError(lastError);
+    if (strictProvider) {
+      if (
+        message.includes("image generation is only supported by certain models")
+      ) {
+        throw new InternalServerErrorException(
+          "Doubao image generation failed: DOUBAO_IMAGE_ENDPOINT 不是图像模型 Endpoint，请切换为豆包文生图模型的 Endpoint ID",
+        );
+      }
+      if (this.isTimeoutError(lastError)) {
+        throw new InternalServerErrorException(
+          `Doubao image generation failed: timeout after ${imageTimeoutMs}ms (retried ${maxRetries} times). 可配置 DOUBAO_IMAGE_TIMEOUT_MS（例如 90000）后重试`,
+        );
+      }
+      throw new InternalServerErrorException(
+        `Doubao image generation failed: ${message}`,
+      );
+    }
+    this.logger.warn(
+      `Doubao image generation failed, using placeholder fallback: ${message}`,
+    );
+    return {
+      imageUrl: this.buildPlaceholderImageUrl(input.prompt),
+      raw: { fallback: true, message, provider: "fallback" },
+      provider: "fallback",
+    };
+  }
+
+  async generateVideo(input: GenerateVideoInput) {
+    const provider = input.provider ?? "doubao";
+    const isSeedDance = provider === "seeddance";
+    const endpoint = this.configService.get<string>(
+      isSeedDance ? "SEEDDANCE_VIDEO_ENDPOINT" : "DOUBAO_VIDEO_ENDPOINT",
+    );
+    const apiKey = this.configService.get<string>(
+      isSeedDance ? "SEEDDANCE_API_KEY" : "DOUBAO_API_KEY",
+    );
     if (!endpoint || !apiKey) {
       const missing = [
-        isSeedDance ? 'SEEDDANCE_VIDEO_ENDPOINT' : 'DOUBAO_VIDEO_ENDPOINT',
-        isSeedDance ? 'SEEDDANCE_API_KEY' : 'DOUBAO_API_KEY',
+        isSeedDance ? "SEEDDANCE_VIDEO_ENDPOINT" : "DOUBAO_VIDEO_ENDPOINT",
+        isSeedDance ? "SEEDDANCE_API_KEY" : "DOUBAO_API_KEY",
       ].filter((key) => !this.configService.get<string>(key));
-      throw new InternalServerErrorException(`Missing env: ${missing.join(', ')}`);
+      throw new InternalServerErrorException(
+        `Missing env: ${missing.join(", ")}`,
+      );
     }
 
     try {
@@ -301,21 +429,31 @@ export class ModelGatewayService {
               },
             );
 
-      const videoUrl = this.pickUrl(response.data, ['videoUrl', 'video_url', 'url', 'video']);
+      const videoUrl = this.pickUrl(response.data, [
+        "videoUrl",
+        "video_url",
+        "url",
+        "video",
+      ]);
       if (!videoUrl) {
         throw new Error(`${provider} video response missing video url`);
       }
 
-      return { videoUrl, raw: { ...((response.data as object) ?? {}), provider } };
+      return {
+        videoUrl,
+        raw: { ...((response.data as object) ?? {}), provider },
+      };
     } catch (error) {
       const message = this.formatProviderError(error);
-      throw new InternalServerErrorException(`${provider} video generation failed: ${message}`);
+      throw new InternalServerErrorException(
+        `${provider} video generation failed: ${message}`,
+      );
     }
   }
 
   async asr(input: AsrInput) {
-    const endpoint = this.required('DOUBAO_ASR_ENDPOINT');
-    const apiKey = this.required('DOUBAO_API_KEY');
+    const endpoint = this.required("DOUBAO_ASR_ENDPOINT");
+    const apiKey = this.required("DOUBAO_API_KEY");
     const response = await axios.post(
       endpoint,
       { mediaUrl: input.mediaUrl },
@@ -324,24 +462,28 @@ export class ModelGatewayService {
 
     const text = this.pickText(response.data);
     if (!text) {
-      throw new InternalServerErrorException('ASR response missing transcript');
+      throw new InternalServerErrorException("ASR response missing transcript");
     }
 
     return { text, raw: response.data };
   }
 
   async tts(input: TtsInput) {
-    const endpoint = this.required('DOUBAO_TTS_ENDPOINT');
-    const apiKey = this.required('DOUBAO_API_KEY');
+    const endpoint = this.required("DOUBAO_TTS_ENDPOINT");
+    const apiKey = this.required("DOUBAO_API_KEY");
     const response = await axios.post(
       endpoint,
-      { text: input.text, voice: input.voice ?? 'female_zh' },
+      { text: input.text, voice: input.voice ?? "female_zh" },
       { headers: { Authorization: `Bearer ${apiKey}` } },
     );
 
-    const audioUrl = this.pickUrl(response.data, ['audioUrl', 'audio_url', 'url']);
+    const audioUrl = this.pickUrl(response.data, [
+      "audioUrl",
+      "audio_url",
+      "url",
+    ]);
     if (!audioUrl) {
-      throw new InternalServerErrorException('TTS response missing audio url');
+      throw new InternalServerErrorException("TTS response missing audio url");
     }
 
     return { audioUrl, raw: response.data };
@@ -360,23 +502,27 @@ export class ModelGatewayService {
     return /^ep-[a-zA-Z0-9-]+$/.test(value);
   }
 
-  private async callDoubaoByEndpointId(endpointId: string, apiKey: string, prompt: string) {
+  private async callDoubaoByEndpointId(
+    endpointId: string,
+    apiKey: string,
+    prompt: string,
+  ) {
     const baseUrl =
-      this.configService.get<string>('DOUBAO_TEXT_BASE_URL') ??
-      'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
+      this.configService.get<string>("DOUBAO_TEXT_BASE_URL") ??
+      "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
     return axios.post(
       baseUrl,
       {
         model: endpointId,
         messages: [
-          { role: 'system', content: '你是短视频脚本改写助手。' },
-          { role: 'user', content: prompt },
+          { role: "system", content: "你是短视频脚本改写助手。" },
+          { role: "user", content: prompt },
         ],
       },
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+          "Content-Type": "application/json",
         },
         timeout: this.modelHttpTimeoutMs(),
       },
@@ -388,10 +534,11 @@ export class ModelGatewayService {
     apiKey: string,
     prompt: string,
     referenceImageUrl?: string,
+    timeoutMs?: number,
   ) {
     const baseUrl =
-      this.configService.get<string>('DOUBAO_IMAGE_BASE_URL') ??
-      'https://ark.cn-beijing.volces.com/api/v3/images/generations';
+      this.configService.get<string>("DOUBAO_IMAGE_BASE_URL") ??
+      "https://ark.cn-beijing.volces.com/api/v3/images/generations";
     const payload: Record<string, unknown> = {
       model: endpointId,
       prompt,
@@ -404,17 +551,13 @@ export class ModelGatewayService {
       payload.reference_image_url = referenceImageUrl;
       payload.referenceImageUrl = referenceImageUrl;
     }
-    return axios.post(
-      baseUrl,
-      payload,
-      {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: this.modelHttpTimeoutMs(),
+    return axios.post(baseUrl, payload, {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
       },
-    );
+      timeout: timeoutMs ?? this.imageHttpTimeoutMs(),
+    });
   }
 
   private async callDoubaoVideoByEndpointId(
@@ -425,15 +568,17 @@ export class ModelGatewayService {
     durationSec = 4,
   ) {
     const taskBaseUrl =
-      this.configService.get<string>('DOUBAO_VIDEO_BASE_URL') ??
-      'https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks';
-    const resolution = '1080p';
-    const ratio = '9:16';
+      this.configService.get<string>("DOUBAO_VIDEO_BASE_URL") ??
+      "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks";
+    const resolution = "1080p";
+    const ratio = "9:16";
     const decoratedPrompt = `${prompt} --resolution ${resolution} --ratio ${ratio} --dur ${durationSec}`;
-    const content: Array<Record<string, unknown>> = [{ type: 'text', text: decoratedPrompt }];
+    const content: Array<Record<string, unknown>> = [
+      { type: "text", text: decoratedPrompt },
+    ];
     if (imageUrl) {
       content.push({
-        type: 'image_url',
+        type: "image_url",
         image_url: { url: imageUrl },
       });
     }
@@ -447,67 +592,98 @@ export class ModelGatewayService {
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+          "Content-Type": "application/json",
         },
         timeout: this.modelHttpTimeoutMs(),
       },
     );
 
-    const taskId = this.pickString(createResp.data, ['id', 'task_id', 'taskId']);
+    const taskId = this.pickString(createResp.data, [
+      "id",
+      "task_id",
+      "taskId",
+    ]);
     if (!taskId) {
-      throw new Error('Doubao video create task response missing id');
+      throw new Error("Doubao video create task response missing id");
     }
 
     const pollTimeoutMs = this.videoPollTimeoutMs();
     const pollIntervalMs = this.videoPollIntervalMs();
     const start = Date.now();
-    let lastStatus = 'unknown';
+    let lastStatus = "unknown";
     while (Date.now() - start < pollTimeoutMs) {
       const statusResp = await axios.get(`${taskBaseUrl}/${taskId}`, {
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+          "Content-Type": "application/json",
         },
         timeout: this.modelHttpTimeoutMs(),
       });
       const statusPayload =
-        statusResp.data?.data && typeof statusResp.data.data === 'object'
+        statusResp.data?.data && typeof statusResp.data.data === "object"
           ? statusResp.data.data
           : statusResp.data;
-      const status = (this.pickString(statusPayload, ['status', 'state']) ?? '').toLowerCase();
+      const status = (
+        this.pickString(statusPayload, ["status", "state"]) ?? ""
+      ).toLowerCase();
       if (status) {
         lastStatus = status;
       }
-      if (status === 'succeeded' || status === 'success' || status === 'completed') {
+      if (
+        status === "succeeded" ||
+        status === "success" ||
+        status === "completed"
+      ) {
         return { ...statusResp, data: statusPayload };
       }
-      if (status === 'failed' || status === 'canceled' || status === 'cancelled') {
+      if (
+        status === "failed" ||
+        status === "canceled" ||
+        status === "cancelled"
+      ) {
         const reason =
-          this.pickString(statusPayload, ['message', 'error_message', 'reason']) ??
-          this.pickString(statusResp.data?.error, ['message']) ??
-          '';
-        throw new Error(`Doubao video task ${taskId} ended with status ${status}${reason ? `: ${reason}` : ''}`);
+          this.pickString(statusPayload, [
+            "message",
+            "error_message",
+            "reason",
+          ]) ??
+          this.pickString(statusResp.data?.error, ["message"]) ??
+          "";
+        throw new Error(
+          `Doubao video task ${taskId} ended with status ${status}${reason ? `: ${reason}` : ""}`,
+        );
       }
       await this.sleep(pollIntervalMs);
     }
 
-    throw new Error(`Doubao video task ${taskId} polling timeout, last status=${lastStatus}`);
+    throw new Error(
+      `Doubao video task ${taskId} polling timeout, last status=${lastStatus}`,
+    );
   }
 
-  private async tryGenerateImageWithInfsh(input: GenerateImageInput): Promise<GenerateImageResult | null> {
+  private async tryGenerateImageWithInfsh(
+    input: GenerateImageInput,
+  ): Promise<GenerateImageResult | null> {
     if (this.infshUnavailable) {
       return null;
     }
-    const enabledRaw = this.configService.get<string>('INFSH_IMAGE_ENABLED');
-    if (enabledRaw && ['0', 'false', 'off'].includes(enabledRaw.trim().toLowerCase())) {
+    const enabledRaw = this.configService.get<string>("INFSH_IMAGE_ENABLED");
+    if (
+      enabledRaw &&
+      ["0", "false", "off"].includes(enabledRaw.trim().toLowerCase())
+    ) {
       return null;
     }
 
-    const infshBin = this.configService.get<string>('INFSH_BIN') ?? join(homedir(), '.local/bin/infsh');
-    const imageApp = this.configService.get<string>('INFSH_IMAGE_APP') ?? 'pruna/p-image';
-    const imageEditApp = this.configService.get<string>('INFSH_IMAGE_EDIT_APP');
-    const appId = input.referenceImageUrl && imageEditApp ? imageEditApp : imageApp;
-    const aspectRatio = this.configService.get<string>('INFSH_IMAGE_ASPECT');
+    const infshBin =
+      this.configService.get<string>("INFSH_BIN") ??
+      join(homedir(), ".local/bin/infsh");
+    const imageApp =
+      this.configService.get<string>("INFSH_IMAGE_APP") ?? "pruna/p-image";
+    const imageEditApp = this.configService.get<string>("INFSH_IMAGE_EDIT_APP");
+    const appId =
+      input.referenceImageUrl && imageEditApp ? imageEditApp : imageApp;
+    const aspectRatio = this.configService.get<string>("INFSH_IMAGE_ASPECT");
     const payload: Record<string, unknown> = { prompt: input.prompt };
     if (input.referenceImageUrl && imageEditApp) {
       payload.image_url = input.referenceImageUrl;
@@ -518,26 +694,37 @@ export class ModelGatewayService {
 
     try {
       await this.ensureInfshLogin(infshBin);
-      const result = await this.execCommand(infshBin, ['app', 'run', appId, '--json', '--input', JSON.stringify(payload)]);
+      const result = await this.execCommand(infshBin, [
+        "app",
+        "run",
+        appId,
+        "--json",
+        "--input",
+        JSON.stringify(payload),
+      ]);
       const imageUrl = this.findFirstImageUrl(result.stdout);
       if (!imageUrl) {
-        this.logger.warn(`infsh image app returned no image url: ${result.stdout.slice(0, 400)}`);
+        this.logger.warn(
+          `infsh image app returned no image url: ${result.stdout.slice(0, 400)}`,
+        );
         return null;
       }
 
       return {
         imageUrl,
         raw: {
-          provider: 'infsh',
+          provider: "infsh",
           appId,
           payload,
           result: this.parseJsonLoose(result.stdout) ?? result.stdout,
         },
-        provider: 'infsh',
+        provider: "infsh",
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`infsh image generation unavailable, fallback to doubao/placeholder: ${message}`);
+      this.logger.warn(
+        `infsh image generation unavailable, fallback to doubao/placeholder: ${message}`,
+      );
       this.infshUnavailable = true;
       return null;
     }
@@ -546,21 +733,28 @@ export class ModelGatewayService {
   private async ensureInfshLogin(infshBin: string) {
     if (this.infshLoginChecked) return;
 
-    const meResult = await this.execCommand(infshBin, ['me'], true);
+    const meResult = await this.execCommand(infshBin, ["me"], true);
     if (meResult.code === 0) {
       this.infshLoginChecked = true;
       return;
     }
 
     const apiKey =
-      this.configService.get<string>('INFSH_API_KEY') ?? this.configService.get<string>('INFERENCE_API_KEY');
+      this.configService.get<string>("INFSH_API_KEY") ??
+      this.configService.get<string>("INFERENCE_API_KEY");
     if (!apiKey) {
-      throw new Error('INFSH_API_KEY is missing and infsh is not logged in');
+      throw new Error("INFSH_API_KEY is missing and infsh is not logged in");
     }
 
-    const loginResult = await this.execCommand(infshBin, ['login', '--key', apiKey], true);
+    const loginResult = await this.execCommand(
+      infshBin,
+      ["login", "--key", apiKey],
+      true,
+    );
     if (loginResult.code !== 0) {
-      throw new Error(loginResult.stderr || loginResult.stdout || 'infsh login failed');
+      throw new Error(
+        loginResult.stderr || loginResult.stdout || "infsh login failed",
+      );
     }
 
     this.infshLoginChecked = true;
@@ -572,8 +766,8 @@ export class ModelGatewayService {
     try {
       return JSON.parse(text);
     } catch {
-      const firstBrace = text.indexOf('{');
-      const lastBrace = text.lastIndexOf('}');
+      const firstBrace = text.indexOf("{");
+      const lastBrace = text.lastIndexOf("}");
       if (firstBrace !== -1 && lastBrace > firstBrace) {
         try {
           return JSON.parse(text.slice(firstBrace, lastBrace + 1));
@@ -581,8 +775,8 @@ export class ModelGatewayService {
           return null;
         }
       }
-      const firstBracket = text.indexOf('[');
-      const lastBracket = text.lastIndexOf(']');
+      const firstBracket = text.indexOf("[");
+      const lastBracket = text.lastIndexOf("]");
       if (firstBracket !== -1 && lastBracket > firstBracket) {
         try {
           return JSON.parse(text.slice(firstBracket, lastBracket + 1));
@@ -600,14 +794,17 @@ export class ModelGatewayService {
     if (fromParsed) return fromParsed;
 
     const matches = rawOutput.match(/https?:\/\/[^\s"'`]+/g) ?? [];
-    const imageLike = matches.find((item) => /\.(png|jpe?g|webp|gif|bmp|svg)(\?|$)/i.test(item)) ?? matches[0];
+    const imageLike =
+      matches.find((item) =>
+        /\.(png|jpe?g|webp|gif|bmp|svg)(\?|$)/i.test(item),
+      ) ?? matches[0];
     if (!imageLike) return null;
-    return imageLike.replace(/[),.;]+$/, '');
+    return imageLike.replace(/[),.;]+$/, "");
   }
 
-  private findImageUrlInValue(value: unknown, key = ''): string | null {
-    if (typeof value === 'string') {
-      if (!value.startsWith('http')) return null;
+  private findImageUrlInValue(value: unknown, key = ""): string | null {
+    if (typeof value === "string") {
+      if (!value.startsWith("http")) return null;
       if (/(image|preview|output|artifact|file|url)/i.test(key)) {
         return value;
       }
@@ -625,7 +822,7 @@ export class ModelGatewayService {
       return null;
     }
 
-    if (value && typeof value === 'object') {
+    if (value && typeof value === "object") {
       const record = value as Record<string, unknown>;
       for (const [k, v] of Object.entries(record)) {
         const found = this.findImageUrlInValue(v, k);
@@ -637,35 +834,43 @@ export class ModelGatewayService {
   }
 
   private execCommand(bin: string, args: string[], allowFailure = false) {
-    return new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      let stdout = '';
-      let stderr = '';
-      child.stdout.on('data', (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
-      });
-      child.on('error', (error) => {
-        if (allowFailure) {
-          resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` });
-          return;
-        }
-        reject(error);
-      });
-      child.on('close', (code) => {
-        if ((code ?? -1) !== 0 && !allowFailure) {
-          reject(new Error(stderr || stdout || `${bin} ${args.join(' ')} failed with ${code}`));
-          return;
-        }
-        resolve({ code: code ?? -1, stdout, stderr });
-      });
-    });
+    return new Promise<{ code: number; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.on("error", (error) => {
+          if (allowFailure) {
+            resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` });
+            return;
+          }
+          reject(error);
+        });
+        child.on("close", (code) => {
+          if ((code ?? -1) !== 0 && !allowFailure) {
+            reject(
+              new Error(
+                stderr ||
+                  stdout ||
+                  `${bin} ${args.join(" ")} failed with ${code}`,
+              ),
+            );
+            return;
+          }
+          resolve({ code: code ?? -1, stdout, stderr });
+        });
+      },
+    );
   }
 
   private modelHttpTimeoutMs(): number {
-    const raw = this.configService.get<string>('MODEL_HTTP_TIMEOUT_MS');
+    const raw = this.configService.get<string>("MODEL_HTTP_TIMEOUT_MS");
     const parsed = Number(raw);
     if (Number.isFinite(parsed) && parsed > 0) {
       return parsed;
@@ -673,14 +878,89 @@ export class ModelGatewayService {
     return 20000;
   }
 
+  private imageHttpTimeoutMs(): number {
+    const specificRaw = this.configService.get<string>(
+      "DOUBAO_IMAGE_TIMEOUT_MS",
+    );
+    const specificParsed = Number(specificRaw);
+    if (Number.isFinite(specificParsed) && specificParsed > 0) {
+      return specificParsed;
+    }
+    const commonRaw = this.configService.get<string>("MODEL_HTTP_TIMEOUT_MS");
+    const commonParsed = Number(commonRaw);
+    if (Number.isFinite(commonParsed) && commonParsed > 0) {
+      return commonParsed;
+    }
+    return 90000;
+  }
+
+  private imageGenerateMaxRetries(): number {
+    const raw = this.configService.get<string>("DOUBAO_IMAGE_MAX_RETRIES");
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(Math.floor(parsed), 5);
+    }
+    return 3;
+  }
+
+  private imageRetryBackoffMs(attempt: number): number {
+    const base = 1200;
+    return Math.min(base * 2 ** Math.max(attempt - 1, 0), 8000);
+  }
+
+  private isTimeoutError(error: unknown): boolean {
+    if (!axios.isAxiosError(error)) {
+      return false;
+    }
+    return (
+      error.code === "ECONNABORTED" ||
+      /timeout/i.test(error.message ?? "") ||
+      /timed out/i.test(error.message ?? "")
+    );
+  }
+
+  private shouldRetryImageError(error: unknown): boolean {
+    if (!axios.isAxiosError(error)) {
+      return false;
+    }
+
+    if (this.isTimeoutError(error)) {
+      return true;
+    }
+
+    const status = error.response?.status;
+    if (status && (status === 408 || status === 429 || status >= 500)) {
+      return true;
+    }
+
+    if (!error.response) {
+      const code = (error.code ?? "").toUpperCase();
+      if (
+        [
+          "ETIMEDOUT",
+          "ECONNRESET",
+          "ECONNREFUSED",
+          "EHOSTUNREACH",
+          "ENOTFOUND",
+          "EAI_AGAIN",
+          "ERR_NETWORK",
+        ].includes(code)
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   private formatProviderError(error: unknown): string {
     if (axios.isAxiosError(error)) {
       const status = error.response?.status;
       const data = error.response?.data;
       const raw =
-        typeof data === 'string'
+        typeof data === "string"
           ? data
-          : data && typeof data === 'object'
+          : data && typeof data === "object"
             ? JSON.stringify(data)
             : error.message;
       return status ? `HTTP ${status}: ${raw}` : raw;
@@ -694,7 +974,7 @@ export class ModelGatewayService {
   }
 
   private videoPollTimeoutMs(): number {
-    const raw = this.configService.get<string>('VIDEO_TASK_TIMEOUT_MS');
+    const raw = this.configService.get<string>("VIDEO_TASK_TIMEOUT_MS");
     const parsed = Number(raw);
     if (Number.isFinite(parsed) && parsed > 0) {
       return parsed;
@@ -703,7 +983,7 @@ export class ModelGatewayService {
   }
 
   private videoPollIntervalMs(): number {
-    const raw = this.configService.get<string>('VIDEO_TASK_POLL_INTERVAL_MS');
+    const raw = this.configService.get<string>("VIDEO_TASK_POLL_INTERVAL_MS");
     const parsed = Number(raw);
     if (Number.isFinite(parsed) && parsed > 0) {
       return parsed;
@@ -715,15 +995,36 @@ export class ModelGatewayService {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  private buildProfessionalVideoPrompt(input: GenerateVideoPromptInput): string {
+  private buildProfessionalVideoPrompt(
+    input: GenerateVideoPromptInput,
+  ): string {
     return [
       `维持原有风格（${input.style}），`,
+      input.sceneIndex && input.sceneTotal
+        ? `第${input.sceneIndex}镜（共${input.sceneTotal}镜），`
+        : "",
       `围绕分镜“${input.sceneText}”，`,
-      '角色主体一致，服装与妆造根据场景自然变化，',
-      '强调环境光与氛围（电影感、浅景深、细节清晰、高质感），',
-      '镜头语言包含特写与平滑运动，节奏自然，',
-      '1080x1920竖屏构图，干净背景，禁止任何字幕或可读文字。',
-    ].join('');
+      input.keyframePrompt
+        ? `以关键帧视觉基调“${input.keyframePrompt}”为静态参考并扩展为连贯动态镜头，`
+        : "",
+      "角色主体一致，服装与妆造根据场景自然变化，",
+      "强调环境光与氛围（电影感、浅景深、细节清晰、高质感），",
+      "镜头语言包含特写与平滑运动，节奏自然，",
+      "1080x1920竖屏构图，干净背景，禁止任何字幕或可读文字。",
+    ].join("");
+  }
+
+  private buildProfessionalKeyframePrompt(
+    input: GenerateKeyframePromptInput,
+  ): string {
+    return [
+      `风格：电影感写实，融合${input.style}调性。`,
+      `分镜：第${input.sceneIndex}镜 / 共${input.sceneTotal}镜。`,
+      `场景内容：${input.sceneText}。`,
+      "镜头语言：主体清晰，前后景层次分明，光影自然，情绪稳定，细节真实。",
+      "角色约束：保持同一人物身份，动作与服装根据当前场景变化，不照搬参考图背景。",
+      "画面约束：1080x1920 竖屏，禁止任何字幕、文字、logo、水印与可读字符。",
+    ].join("\n");
   }
 
   private buildLocalScriptRewrite(input: RewriteScriptInput): string {
@@ -739,29 +1040,32 @@ export class ModelGatewayService {
       return mapped;
     }
 
-    const opening = '留一段话，给正在长大的你';
-    const body = (lines.length ? lines : ['把今天过好，就是通往明天的路。'])
+    const opening = "留一段话，给正在长大的你";
+    const body = (lines.length ? lines : ["把今天过好，就是通往明天的路。"])
       .slice(0, 8)
-      .map((line, index) => `${this.fallbackTopic(line, index)}｜${line.replace(/[，,；;。！？!?]+$/g, '')}`);
-    const closing = '终有一日，你会活成自己喜欢的样子';
-    return [opening, ...body, closing].join('\n');
+      .map(
+        (line, index) =>
+          `${this.fallbackTopic(line, index)}｜${line.replace(/[，,；;。！？!?]+$/g, "")}`,
+      );
+    const closing = "终有一日，你会活成自己喜欢的样子";
+    return [opening, ...body, closing].join("\n");
   }
 
   private tryBuildGrowthRewrite(sourceText: string): string | null {
     const traitMap: Record<string, string> = {
-      自勉: '勇气｜从第一步开始',
-      自立: '边界｜把“拒绝”说得温柔',
-      自愈: '复原力｜跌倒也能弹回',
-      自由: '选择权｜把方向握在手里',
-      自律: '节奏感｜把小事做久',
-      自理: '掌控力｜先把生活盘稳',
-      自主: '信任自己｜让决定算数',
-      自信: '向光｜抬头就有路',
+      自勉: "勇气｜从第一步开始",
+      自立: "边界｜把“拒绝”说得温柔",
+      自愈: "复原力｜跌倒也能弹回",
+      自由: "选择权｜把方向握在手里",
+      自律: "节奏感｜把小事做久",
+      自理: "掌控力｜先把生活盘稳",
+      自主: "信任自己｜让决定算数",
+      自信: "向光｜抬头就有路",
     };
     const traits = Array.from(
       new Set(
         sourceText
-          .replace(/[。！？!?]/g, ' ')
+          .replace(/[。！？!?]/g, " ")
           .split(/[、，,\s]+/)
           .map((item) => item.trim())
           .filter(Boolean),
@@ -772,29 +1076,36 @@ export class ModelGatewayService {
       return null;
     }
 
-    const opening = '留一段话，给正在长大的你';
+    const opening = "留一段话，给正在长大的你";
     const body = traits.map((trait) => traitMap[trait]);
-    const closing = '终有一日，你会活成自己喜欢的样子';
-    return [opening, ...body, closing].join('\n');
+    const closing = "终有一日，你会活成自己喜欢的样子";
+    return [opening, ...body, closing].join("\n");
   }
 
   private fallbackTopic(line: string, index: number): string {
-    const seed = line.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+    const seed = line.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, "");
     if (seed.length >= 4) {
       return seed.slice(0, 4);
     }
     return `要点${index + 1}`;
   }
 
-  private parseSeriesFrameworkText(text: string): { style: string; description: string } {
+  private parseSeriesFrameworkText(text: string): {
+    style: string;
+    description: string;
+  } {
     const json = this.tryExtractJsonObject(text);
     if (json) {
-      const style = this.pickStringField(json, ['style', 'videoStyle', '风格']);
-      const description = this.pickStringField(json, ['description', 'seriesDescription', '描述']);
+      const style = this.pickStringField(json, ["style", "videoStyle", "风格"]);
+      const description = this.pickStringField(json, [
+        "description",
+        "seriesDescription",
+        "描述",
+      ]);
       if (style || description) {
         return {
-          style: style ?? '',
-          description: description ?? '',
+          style: style ?? "",
+          description: description ?? "",
         };
       }
     }
@@ -803,18 +1114,28 @@ export class ModelGatewayService {
       .split(/\n+/)
       .map((item) => item.trim())
       .filter(Boolean);
-    const styleLine = lines.find((line) => /^(\*{0,2})?(风格|style)\s*[:：]/i.test(line));
-    const descLine = lines.find((line) => /^(\*{0,2})?(描述|description)\s*[:：]/i.test(line));
+    const styleLine = lines.find((line) =>
+      /^(\*{0,2})?(风格|style)\s*[:：]/i.test(line),
+    );
+    const descLine = lines.find((line) =>
+      /^(\*{0,2})?(描述|description)\s*[:：]/i.test(line),
+    );
     if (styleLine || descLine) {
       return {
-        style: styleLine ? styleLine.replace(/^(\*{0,2})?(风格|style)\s*[:：]\s*/i, '').trim() : '',
-        description: descLine ? descLine.replace(/^(\*{0,2})?(描述|description)\s*[:：]\s*/i, '').trim() : '',
+        style: styleLine
+          ? styleLine.replace(/^(\*{0,2})?(风格|style)\s*[:：]\s*/i, "").trim()
+          : "",
+        description: descLine
+          ? descLine
+              .replace(/^(\*{0,2})?(描述|description)\s*[:：]\s*/i, "")
+              .trim()
+          : "",
       };
     }
 
     return {
-      style: '',
-      description: '',
+      style: "",
+      description: "",
     };
   }
 
@@ -823,7 +1144,7 @@ export class ModelGatewayService {
     keys: string[],
   ): string | null {
     for (const key of keys) {
-      if (typeof payload[key] === 'string') {
+      if (typeof payload[key] === "string") {
         const value = (payload[key] as string).trim();
         if (value) return value;
       }
@@ -832,19 +1153,24 @@ export class ModelGatewayService {
   }
 
   private tryExtractJsonObject(text: string): Record<string, unknown> | null {
-    const trimmed = text.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
+    const trimmed = text
+      .trim()
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/```$/i, "")
+      .trim();
     try {
       const parsed = JSON.parse(trimmed);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)
         : null;
     } catch {
-      const firstBrace = trimmed.indexOf('{');
-      const lastBrace = trimmed.lastIndexOf('}');
+      const firstBrace = trimmed.indexOf("{");
+      const lastBrace = trimmed.lastIndexOf("}");
       if (firstBrace === -1 || lastBrace <= firstBrace) return null;
       try {
         const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : null;
       } catch {
@@ -855,7 +1181,7 @@ export class ModelGatewayService {
 
   private buildLocalSeriesFramework(keywords: string[]) {
     const cleaned = keywords.map((item) => item.trim()).filter(Boolean);
-    const main = cleaned.slice(0, 6).join('、') || '成长、治愈、行动';
+    const main = cleaned.slice(0, 6).join("、") || "成长、治愈、行动";
     return {
       style: `写实电影感，节奏明快，围绕「${main}」展开的竖屏叙事风格。`,
       description: `这是一个聚焦「${main}」的短视频系列，通过连续人物故事与真实情境，呈现可执行的方法和情绪共鸣，让观众在每一集都能获得一个具体启发。`,
@@ -863,21 +1189,21 @@ export class ModelGatewayService {
   }
 
   private pickText(payload: unknown): string | null {
-    if (!payload || typeof payload !== 'object') return null;
+    if (!payload || typeof payload !== "object") return null;
     const p = payload as Record<string, unknown>;
     const choices = p.choices;
     if (Array.isArray(choices) && choices.length > 0) {
       const first = choices[0] as Record<string, unknown>;
       const message = first?.message as Record<string, unknown> | undefined;
-      if (message && typeof message.content === 'string') {
+      if (message && typeof message.content === "string") {
         return message.content;
       }
     }
-    const candidates = ['text', 'transcript', 'result', 'content'];
+    const candidates = ["text", "transcript", "result", "content"];
     for (const key of candidates) {
-      if (typeof p[key] === 'string') return p[key] as string;
+      if (typeof p[key] === "string") return p[key] as string;
     }
-    if (p.data && typeof p.data === 'object') {
+    if (p.data && typeof p.data === "object") {
       return this.pickText(p.data);
     }
     return null;
@@ -887,25 +1213,25 @@ export class ModelGatewayService {
     const found = this.pickString(payload, fields);
     if (found) return found;
 
-    if (!payload || typeof payload !== 'object') return null;
+    if (!payload || typeof payload !== "object") return null;
     const p = payload as Record<string, unknown>;
     if (Array.isArray(p.data) && p.data.length > 0) {
       const first = p.data[0];
-      if (first && typeof first === 'object') {
+      if (first && typeof first === "object") {
         const candidate = first as Record<string, unknown>;
         for (const field of fields) {
-          if (typeof candidate[field] === 'string') {
+          if (typeof candidate[field] === "string") {
             return candidate[field] as string;
           }
         }
       }
     }
     for (const field of fields) {
-      if (typeof p[field] === 'string') {
+      if (typeof p[field] === "string") {
         return p[field] as string;
       }
     }
-    if (p.data && typeof p.data === 'object') {
+    if (p.data && typeof p.data === "object") {
       return this.pickUrl(p.data, fields);
     }
     return null;
@@ -913,11 +1239,11 @@ export class ModelGatewayService {
 
   private pickString(payload: unknown, fields: string[]): string | null {
     if (payload == null) return null;
-    if (typeof payload === 'string') {
+    if (typeof payload === "string") {
       const trimmed = payload.trim();
       return trimmed || null;
     }
-    if (typeof payload === 'number' || typeof payload === 'boolean') {
+    if (typeof payload === "number" || typeof payload === "boolean") {
       return String(payload);
     }
 
@@ -928,7 +1254,7 @@ export class ModelGatewayService {
     while (queue.length > 0 && depthGuard < 500) {
       depthGuard += 1;
       const current = queue.shift();
-      if (!current || typeof current !== 'object') continue;
+      if (!current || typeof current !== "object") continue;
       if (visited.has(current)) continue;
       visited.add(current);
 
@@ -940,8 +1266,9 @@ export class ModelGatewayService {
       const record = current as Record<string, unknown>;
       for (const field of fields) {
         const direct = record[field];
-        if (typeof direct === 'string' && direct.trim()) return direct.trim();
-        if (typeof direct === 'number' || typeof direct === 'boolean') return String(direct);
+        if (typeof direct === "string" && direct.trim()) return direct.trim();
+        if (typeof direct === "number" || typeof direct === "boolean")
+          return String(direct);
       }
 
       for (const value of Object.values(record)) {

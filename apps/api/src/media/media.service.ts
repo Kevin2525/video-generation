@@ -17,6 +17,8 @@ export class MediaService {
   private readonly s3: S3Client;
   private readonly bucket: string;
   private readonly endpoint?: string;
+  private readonly publicReadBaseUrl?: string;
+  private readonly inlineImageMaxBytes: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -24,6 +26,15 @@ export class MediaService {
   ) {
     this.bucket = this.configService.get<string>('S3_BUCKET', 'video-assets');
     this.endpoint = this.configService.get<string>('S3_ENDPOINT');
+    const configuredPublicReadBaseUrl = this.configService.get<string>('S3_PUBLIC_BASE_URL')?.trim();
+    this.publicReadBaseUrl = configuredPublicReadBaseUrl || undefined;
+    const configuredInlineMaxBytes = Number(
+      this.configService.get<string>('MODEL_INLINE_IMAGE_MAX_BYTES') ?? 4 * 1024 * 1024,
+    );
+    this.inlineImageMaxBytes =
+      Number.isFinite(configuredInlineMaxBytes) && configuredInlineMaxBytes > 0
+        ? configuredInlineMaxBytes
+        : 4 * 1024 * 1024;
 
     this.s3 = new S3Client({
       region: this.configService.get<string>('S3_REGION', 'auto'),
@@ -98,6 +109,71 @@ export class MediaService {
       ...media,
       url,
     };
+  }
+
+  getPublicObjectUrl(bucket: string, objectKey: string) {
+    if (!bucket || !objectKey) return null;
+    if (bucket === 'external') {
+      return objectKey;
+    }
+    if (!this.publicReadBaseUrl) {
+      return null;
+    }
+
+    const encodedBucket = encodeURIComponent(bucket);
+    const encodedKey = objectKey
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+
+    if (
+      this.publicReadBaseUrl.includes('{bucket}') ||
+      this.publicReadBaseUrl.includes('{key}')
+    ) {
+      return this.publicReadBaseUrl
+        .replaceAll('{bucket}', encodedBucket)
+        .replaceAll('{key}', encodedKey);
+    }
+
+    const normalizedBase = this.publicReadBaseUrl.replace(/\/+$/, '');
+    return `${normalizedBase}/${encodedBucket}/${encodedKey}`;
+  }
+
+  async getInlineDataUrl(mediaId: string) {
+    try {
+      const media = await this.prisma.mediaAsset.findUnique({ where: { id: mediaId } });
+      if (!media || media.mediaType !== MediaType.IMAGE || media.bucket === 'external') {
+        return null;
+      }
+
+      const mimeType = this.normalizeInlineMimeType(media.mimeType);
+      if (!mimeType) {
+        return null;
+      }
+
+      const object = await this.s3.send(
+        new GetObjectCommand({
+          Bucket: media.bucket,
+          Key: media.objectKey,
+        }),
+      );
+
+      if (
+        typeof object.ContentLength === 'number' &&
+        object.ContentLength > this.inlineImageMaxBytes
+      ) {
+        return null;
+      }
+
+      const buffer = await this.readObjectBodyAsBuffer(object.Body);
+      if (!buffer.length || buffer.length > this.inlineImageMaxBytes) {
+        return null;
+      }
+
+      return `data:${mimeType};base64,${buffer.toString('base64')}`;
+    } catch {
+      return null;
+    }
   }
 
   async createMediaFromProvider(
@@ -296,5 +372,50 @@ export class MediaService {
 
   private isUniqueConstraintError(error: unknown) {
     return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+  }
+
+  private normalizeInlineMimeType(mimeType?: string | null) {
+    const normalized = (mimeType ?? '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (!normalized) return null;
+    if (normalized === 'image/png') return normalized;
+    if (normalized === 'image/jpeg') return normalized;
+    if (normalized === 'image/jpg') return 'image/jpeg';
+    if (normalized === 'image/webp') return normalized;
+    return null;
+  }
+
+  private async readObjectBodyAsBuffer(body: unknown) {
+    if (!body) return Buffer.alloc(0);
+    if (Buffer.isBuffer(body)) return body;
+    if (body instanceof Uint8Array) return Buffer.from(body);
+
+    const maybeBody = body as {
+      transformToByteArray?: () => Promise<Uint8Array>;
+      [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+    };
+
+    if (typeof maybeBody.transformToByteArray === 'function') {
+      const bytes = await maybeBody.transformToByteArray();
+      return Buffer.from(bytes);
+    }
+
+    if (typeof maybeBody[Symbol.asyncIterator] === 'function') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of body as AsyncIterable<unknown>) {
+        if (Buffer.isBuffer(chunk)) {
+          chunks.push(chunk);
+        } else if (chunk instanceof Uint8Array) {
+          chunks.push(Buffer.from(chunk));
+        } else if (typeof chunk === 'string') {
+          chunks.push(Buffer.from(chunk));
+        }
+      }
+      return Buffer.concat(chunks);
+    }
+
+    return Buffer.alloc(0);
   }
 }
