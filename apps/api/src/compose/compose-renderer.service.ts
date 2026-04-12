@@ -5,14 +5,18 @@ import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { normalizeFfmpegSpawnError, resolveFfmpegBin } from '../common/ffmpeg/ffmpeg-bin';
+import {
+  isFfmpegNotFoundError,
+  normalizeFfmpegSpawnError,
+  resolveFfmpegBinCandidates,
+} from '../common/ffmpeg/ffmpeg-bin';
 
 @Injectable()
 export class ComposeRendererService {
-  private readonly ffmpegBin: string;
+  private readonly ffmpegBins: string[];
 
   constructor(configService: ConfigService) {
-    this.ffmpegBin = resolveFfmpegBin(configService);
+    this.ffmpegBins = resolveFfmpegBinCandidates(configService);
   }
 
   async compose(clipUrls: string[], narrationUrl?: string): Promise<{ outputPath: string; workDir: string }> {
@@ -84,15 +88,37 @@ export class ComposeRendererService {
   }
 
   private exec(args: string[]) {
+    return this.execWithFallback(args);
+  }
+
+  private async execWithFallback(args: string[]) {
+    let lastMissingError: Error | null = null;
+    for (const bin of this.ffmpegBins) {
+      try {
+        await this.execSingle(bin, args);
+        return;
+      } catch (error) {
+        if (isFfmpegNotFoundError(error)) {
+          lastMissingError = normalizeFfmpegSpawnError(error, bin);
+          continue;
+        }
+        throw normalizeFfmpegSpawnError(error, bin);
+      }
+    }
+    throw (
+      lastMissingError ??
+      new Error(`ffmpeg binary not found. attempted bins: ${this.ffmpegBins.join(', ')}`)
+    );
+  }
+
+  private execSingle(bin: string, args: string[]) {
     return new Promise<void>((resolve, reject) => {
-      const child = spawn(this.ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       let stderr = '';
       child.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
       });
-      child.on('error', (error) => {
-        reject(normalizeFfmpegSpawnError(error, this.ffmpegBin));
-      });
+      child.on('error', reject);
       child.on('close', (code) => {
         if (code === 0) {
           resolve();

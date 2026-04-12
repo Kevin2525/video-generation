@@ -1,5 +1,6 @@
 import { Processor, WorkerHost, InjectQueue } from "@nestjs/bullmq";
 import {
+  BadRequestException,
   InternalServerErrorException,
   Logger,
 } from "@nestjs/common";
@@ -20,8 +21,9 @@ import { ConfigService } from "@nestjs/config";
 import axios from "axios";
 import { JobName, QueueName } from "../../common/enums/jobs.enum";
 import {
+  isFfmpegNotFoundError,
   normalizeFfmpegSpawnError,
-  resolveFfmpegBin,
+  resolveFfmpegBinCandidates,
 } from "../../common/ffmpeg/ffmpeg-bin";
 import { MediaService } from "../../media/media.service";
 import { ModelGatewayService } from "../../model-gateway/model-gateway.service";
@@ -34,10 +36,95 @@ class TaskCanceledError extends Error {
   }
 }
 
+type ComposeTemplateId =
+  | "motivation"
+  | "knowledge"
+  | "daily_vlog"
+  | "cinematic";
+type ComposeTransitionType = "cut" | "fade" | "smoothleft" | "circleopen";
+type ComposeSubtitleStyle = "cinematic" | "minimal" | "headline";
+type ComposeBgmPreset = "uplift" | "focus" | "calm";
+
+type ComposeSceneInput = {
+  clipUrl: string;
+  durationSec: number;
+  subtitleText: string;
+};
+
+type ComposeRenderTemplate = {
+  id: ComposeTemplateId;
+  label: string;
+  transitionType: ComposeTransitionType;
+  transitionDurationSec: number;
+  subtitleStyle: ComposeSubtitleStyle;
+  bgmPreset: ComposeBgmPreset;
+  bgmVolume: number;
+};
+
+type ComposeRenderConfig = {
+  template: ComposeRenderTemplate;
+  transitionType: ComposeTransitionType;
+  transitionDurationSec: number;
+  playbackRate: number;
+  introEnabled: boolean;
+  introDurationSec: number;
+  introText?: string;
+  outroEnabled: boolean;
+  outroDurationSec: number;
+  outroText?: string;
+  subtitleEnabled: boolean;
+  subtitleStyle: ComposeSubtitleStyle;
+  subtitleBottomOffset: number;
+  bgmEnabled: boolean;
+  bgmPreset: ComposeBgmPreset;
+  bgmVolume: number;
+};
+
+const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate> =
+  {
+    motivation: {
+      id: "motivation",
+      label: "励志成长热门模板",
+      transitionType: "fade",
+      transitionDurationSec: 0.36,
+      subtitleStyle: "headline",
+      bgmPreset: "uplift",
+      bgmVolume: 0.4,
+    },
+    knowledge: {
+      id: "knowledge",
+      label: "知识表达热门模板",
+      transitionType: "smoothleft",
+      transitionDurationSec: 0.28,
+      subtitleStyle: "minimal",
+      bgmPreset: "focus",
+      bgmVolume: 0.34,
+    },
+    daily_vlog: {
+      id: "daily_vlog",
+      label: "日常Vlog热门模板",
+      transitionType: "circleopen",
+      transitionDurationSec: 0.26,
+      subtitleStyle: "cinematic",
+      bgmPreset: "calm",
+      bgmVolume: 0.36,
+    },
+    cinematic: {
+      id: "cinematic",
+      label: "电影感叙事热门模板",
+      transitionType: "fade",
+      transitionDurationSec: 0.45,
+      subtitleStyle: "cinematic",
+      bgmPreset: "calm",
+      bgmVolume: 0.3,
+    },
+  };
+
 @Processor(QueueName.JobTasks)
 export class JobTaskProcessor extends WorkerHost {
   private readonly logger = new Logger(JobTaskProcessor.name);
   private readonly ffmpegBin: string;
+  private readonly ffmpegFallbackBins: string[];
   private static readonly SCENE_GENERATE_RETRY_TIMES = 3;
   private static readonly LEGACY_STYLE_PHRASE =
     "温暖低饱和色调，快剪日常碎片+慢镜头感悟时刻，bgm轻柔转励志，节奏张弛有度";
@@ -50,7 +137,9 @@ export class JobTaskProcessor extends WorkerHost {
     @InjectQueue(QueueName.JobTasks) private readonly queue: Queue,
   ) {
     super();
-    this.ffmpegBin = resolveFfmpegBin(configService);
+    const candidates = resolveFfmpegBinCandidates(configService);
+    this.ffmpegBin = candidates[0] ?? "ffmpeg";
+    this.ffmpegFallbackBins = candidates.slice(1);
   }
 
   async process(job: Job<{ taskId: string }>) {
@@ -516,6 +605,8 @@ export class JobTaskProcessor extends WorkerHost {
       narrationMode?: "tts" | "upload";
       narrationAssetId?: string;
       voice?: string;
+      previewOnly?: boolean;
+      previewDurationSec?: number;
     };
 
     const composition = await this.prisma.composition.findUnique({
@@ -530,8 +621,18 @@ export class JobTaskProcessor extends WorkerHost {
       orderBy: { sceneIndex: "asc" },
     });
 
-    const clipUrls: string[] = [];
-    for (const scene of scenes) {
+    const previewOnly = payload.previewOnly === true;
+    const previewDurationSec = this.clampNumber(
+      payload.previewDurationSec ?? 4,
+      3,
+      5,
+    );
+    const effectiveScenes = previewOnly
+      ? scenes.slice(0, Math.min(2, scenes.length))
+      : scenes;
+
+    const sceneInputs: ComposeSceneInput[] = [];
+    for (const scene of effectiveScenes) {
       let clip = await this.prisma.sceneClip.findFirst({
         where: { sceneId: scene.id },
         orderBy: { version: "desc" },
@@ -578,60 +679,158 @@ export class JobTaskProcessor extends WorkerHost {
       }
 
       if (!clip) continue;
+      let clipUrl: string;
       if (clip.media.bucket === "external") {
-        clipUrls.push(clip.media.objectKey);
+        clipUrl = clip.media.objectKey;
       } else {
         const signed = await this.mediaService.getPresignedReadUrl(
           clip.media.id,
         );
-        clipUrls.push(signed.url);
+        clipUrl = signed.url;
       }
+      sceneInputs.push({
+        clipUrl,
+        durationSec: previewOnly
+          ? previewDurationSec / Math.max(1, effectiveScenes.length)
+          : scene.durationSec,
+        subtitleText: scene.scriptText,
+      });
     }
-    if (clipUrls.length === 0) {
+    if (sceneInputs.length === 0) {
       throw new InternalServerErrorException(
         "No generated scene clips found; generate keyframes first",
       );
     }
 
+    const composeConfig = this.buildComposeRenderConfig(
+      composition.transitionConfig,
+      composition.subtitleConfig,
+    );
+    // Final output should always include BGM to keep short-video delivery rich and complete.
+    if (!previewOnly) {
+      composeConfig.bgmEnabled = true;
+      composeConfig.bgmVolume = Math.max(0.24, composeConfig.bgmVolume);
+      composeConfig.subtitleEnabled = true;
+      composeConfig.subtitleBottomOffset = this.clampNumber(
+        composeConfig.subtitleBottomOffset,
+        42,
+        88,
+      );
+    }
+
     let narrationUrl: string | undefined;
     let narrationAssetId = payload.narrationAssetId;
-    if ((payload.narrationMode ?? "tts") === "tts") {
-      const script = await this.prisma.episodeScript.findFirst({
-        where: { episodeId: payload.episodeId },
-        orderBy: { version: "desc" },
-      });
-      const text = script?.confirmedText ?? script?.rewrittenText;
-      if (text) {
-        try {
-          const tts = await this.modelGatewayService.tts({
-            text,
-            voice: payload.voice,
-          });
-          const narrationAsset = await this.mediaService.createExternalMedia(
+    const narrationMode = payload.narrationMode ?? "tts";
+    const ttsCapability = await this.modelGatewayService.ttsCapabilities();
+    const ttsAvailable = ttsCapability.available;
+    const requireNarration = !previewOnly;
+    const script = await this.prisma.episodeScript.findFirst({
+      where: { episodeId: payload.episodeId },
+      orderBy: { version: "desc" },
+    });
+    const narrationText = this.resolveComposeNarrationText(
+      script?.confirmedText ?? script?.rewrittenText,
+      effectiveScenes.map((scene) => scene.scriptText),
+    );
+    let narrationFailureReason = "";
+    if (narrationMode === "upload" && !payload.narrationAssetId) {
+      throw new BadRequestException(
+        "当前为上传旁白模式，请先上传旁白音频后再生成成片",
+      );
+    }
+    if (narrationMode === "upload" && payload.narrationAssetId) {
+      try {
+        const signed = await this.mediaService.getPresignedReadUrl(
+          payload.narrationAssetId,
+        );
+        narrationUrl = signed.url;
+      } catch (error) {
+        narrationFailureReason =
+          error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (narrationMode === "tts" && !ttsAvailable) {
+      throw new BadRequestException(
+        "当前环境未配置 TTS Provider，请切换为“上传音频”并上传旁白后再重试",
+      );
+    }
+    if (narrationMode === "tts" && !narrationUrl && narrationText) {
+      try {
+        const tts = await this.modelGatewayService.tts({
+          text: narrationText,
+          voice: payload.voice,
+        });
+        let narrationAsset:
+          | {
+              id: string;
+            }
+          | undefined;
+        if (tts.audioBuffer) {
+          const uploaded = await this.mediaService.uploadFromBuffer(
+            {
+              originalname: tts.filename ?? "narration.mp3",
+              mimetype: tts.mimeType ?? "audio/mpeg",
+              buffer: tts.audioBuffer,
+              size: tts.audioBuffer.length,
+            },
+            { mediaType: MediaType.AUDIO, folder: "tts" },
+            tts.provider,
+          );
+          narrationAsset = uploaded;
+          narrationUrl = uploaded.previewUrl;
+        } else if (tts.audioUrl) {
+          narrationAsset = await this.mediaService.createExternalMedia(
             tts.audioUrl,
             MediaType.AUDIO,
-            "audio/mpeg",
-            "doubao",
+            tts.mimeType ?? "audio/mpeg",
+            tts.provider,
           );
           narrationUrl = tts.audioUrl;
-          narrationAssetId = narrationAsset.id;
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          this.logger.warn(
-            `TTS unavailable, compose will continue without narration: ${message}`,
+        } else {
+          throw new Error("TTS returned neither audioBuffer nor audioUrl");
+        }
+        narrationAssetId = narrationAsset.id;
+      } catch (error) {
+        narrationFailureReason =
+          error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (!narrationUrl && narrationMode !== "tts") {
+      const reusableNarration = await this.prisma.composition.findFirst({
+        where: {
+          episodeId: payload.episodeId,
+          narrationAssetId: { not: null },
+          status: JobStatus.SUCCEEDED,
+        },
+        orderBy: { createdAt: "desc" },
+        select: { narrationAssetId: true },
+      });
+      if (reusableNarration?.narrationAssetId) {
+        try {
+          const signed = await this.mediaService.getPresignedReadUrl(
+            reusableNarration.narrationAssetId,
           );
+          narrationUrl = signed.url;
+          narrationAssetId = reusableNarration.narrationAssetId;
+        } catch (error) {
+          if (!narrationFailureReason) {
+            narrationFailureReason =
+              error instanceof Error ? error.message : String(error);
+          }
         }
       }
-    } else if (payload.narrationAssetId) {
-      const signed = await this.mediaService.getPresignedReadUrl(
-        payload.narrationAssetId,
+    }
+    if (requireNarration && !narrationUrl) {
+      throw new InternalServerErrorException(
+        narrationFailureReason
+          ? `旁白生成失败，请检查 TTS 或上传旁白音频后重试：${narrationFailureReason}`
+          : "旁白生成失败：缺少可用脚本文案，请先完成脚本确认后再进行视频剪辑",
       );
-      narrationUrl = signed.url;
     }
 
     const { outputPath, workDir } = await this.composeWithFfmpeg(
-      clipUrls,
+      sceneInputs,
+      composeConfig,
       narrationUrl,
     );
     try {
@@ -650,12 +849,18 @@ export class JobTaskProcessor extends WorkerHost {
           status: JobStatus.SUCCEEDED,
         },
       });
-      await this.prisma.episode.update({
-        where: { id: payload.episodeId },
-        data: { status: EpisodeStatus.COMPOSED },
-      });
+      if (!previewOnly) {
+        await this.prisma.episode.update({
+          where: { id: payload.episodeId },
+          data: { status: EpisodeStatus.COMPOSED },
+        });
+      }
 
-      return { outputAssetId: outputAsset.id, narrationAssetId };
+      return {
+        outputAssetId: outputAsset.id,
+        narrationAssetId,
+        previewOnly,
+      };
     } finally {
       await fs.rm(workDir, { recursive: true, force: true });
     }
@@ -1121,63 +1326,204 @@ export class JobTaskProcessor extends WorkerHost {
   }
 
   private async composeWithFfmpeg(
-    clipUrls: string[],
+    sceneInputs: ComposeSceneInput[],
+    config: ComposeRenderConfig,
     narrationUrl?: string,
   ): Promise<{ outputPath: string; workDir: string }> {
     const workDir = await fs.mkdtemp(join(tmpdir(), "video-job-compose-"));
-    const clipPaths: string[] = [];
+    const renderConfig = config;
+    const normalizedClipPaths: string[] = [];
+    const normalizedDurations: number[] = [];
 
-    for (let i = 0; i < clipUrls.length; i += 1) {
-      const filePath = join(workDir, `clip-${i}.mp4`);
-      const response = await axios.get<ArrayBuffer>(clipUrls[i], {
-        responseType: "arraybuffer",
-        timeout: 20000,
-      });
-      await fs.writeFile(filePath, Buffer.from(response.data));
-      clipPaths.push(filePath);
+    for (let i = 0; i < sceneInputs.length; i += 1) {
+      const input = sceneInputs[i];
+      const downloadedPath = join(workDir, `clip-source-${i}.mp4`);
+      const normalizedPath = join(workDir, `clip-${i}.mp4`);
+      const sourceDurationSec = this.normalizeSceneDuration(input.durationSec);
+      const playbackRate = this.clampNumber(renderConfig.playbackRate, 0.72, 1.25);
+      const speedSetptsFactor = 1 / playbackRate;
+      const estimatedRenderDurationSec = this.normalizeRenderedSceneDuration(
+        sourceDurationSec * speedSetptsFactor,
+      );
+
+      await this.downloadBinary(input.clipUrl, downloadedPath, 20000);
+      await this.exec(this.ffmpegBin, [
+        "-y",
+        "-i",
+        downloadedPath,
+        "-t",
+        sourceDurationSec.toFixed(3),
+        "-vf",
+        `scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setpts=${speedSetptsFactor.toFixed(4)}*PTS,fps=30,format=yuv420p`,
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        normalizedPath,
+      ]);
+      const probedDurationSec = await this.probeMediaDurationSec(normalizedPath);
+      const renderDurationSec = this.normalizeRenderedSceneDuration(
+        probedDurationSec ?? estimatedRenderDurationSec,
+      );
+      normalizedClipPaths.push(normalizedPath);
+      normalizedDurations.push(renderDurationSec);
     }
 
-    const listPath = join(workDir, "list.txt");
-    await fs.writeFile(
-      listPath,
-      clipPaths
-        .map((path) => `file '${path.replace(/'/g, "'\\''")}'`)
-        .join("\n"),
-      "utf8",
+    const renderClipPaths = [...normalizedClipPaths];
+    const renderDurations = [...normalizedDurations];
+    const renderSubtitleTexts = sceneInputs.map((item) => item.subtitleText);
+
+    if (renderConfig.introEnabled && normalizedClipPaths.length > 0) {
+      const introPath = join(workDir, "intro.mp4");
+      await this.buildBoundarySegmentClip(
+        normalizedClipPaths[0],
+        introPath,
+        renderConfig.introDurationSec,
+        normalizedDurations[0] ?? renderConfig.introDurationSec,
+        renderConfig.template.id,
+        "intro",
+        renderConfig.introText,
+      );
+      renderClipPaths.unshift(introPath);
+      renderDurations.unshift(renderConfig.introDurationSec);
+      renderSubtitleTexts.unshift("");
+    }
+
+    if (renderConfig.outroEnabled && normalizedClipPaths.length > 0) {
+      const outroPath = join(workDir, "outro.mp4");
+      const lastIndex = normalizedClipPaths.length - 1;
+      await this.buildBoundarySegmentClip(
+        normalizedClipPaths[lastIndex],
+        outroPath,
+        renderConfig.outroDurationSec,
+        normalizedDurations[lastIndex] ?? renderConfig.outroDurationSec,
+        renderConfig.template.id,
+        "outro",
+        renderConfig.outroText,
+      );
+      renderClipPaths.push(outroPath);
+      renderDurations.push(renderConfig.outroDurationSec);
+      renderSubtitleTexts.push("");
+    }
+
+    const transitionDurations = this.buildTransitionDurations(
+      renderDurations,
+      renderConfig.transitionType,
+      renderConfig.transitionDurationSec,
+    );
+    const timeline = this.buildSceneTimeline(renderDurations, transitionDurations);
+    const finalDurationSec =
+      timeline.length > 0
+        ? timeline[timeline.length - 1].endSec
+        : renderDurations.reduce((sum, value) => sum + value, 0);
+
+    const mergedPath = join(workDir, "merged-video.mp4");
+    if (renderClipPaths.length === 1) {
+      await fs.copyFile(renderClipPaths[0], mergedPath);
+    } else if (renderConfig.transitionType === "cut") {
+      await this.concatVideoTracks(renderClipPaths, mergedPath);
+    } else {
+      await this.xfadeVideoTracks(
+        renderClipPaths,
+        renderDurations,
+        transitionDurations,
+        renderConfig.transitionType,
+        mergedPath,
+      );
+    }
+
+    let videoPath = mergedPath;
+    if (renderConfig.subtitleEnabled) {
+      const subtitleInputs: ComposeSceneInput[] = renderDurations.map(
+        (durationSec, index) => ({
+          clipUrl: renderClipPaths[index] ?? "",
+          durationSec,
+          subtitleText: renderSubtitleTexts[index] ?? "",
+        }),
+      );
+      const subtitleEntries = this.buildSubtitleEntriesForTimeline(
+        subtitleInputs,
+        timeline,
+        transitionDurations,
+      );
+      if (subtitleEntries.length > 0) {
+        const subtitlesPath = join(workDir, "subtitles.srt");
+        await fs.writeFile(
+          subtitlesPath,
+          this.buildSrtContent(subtitleEntries),
+          "utf8",
+        );
+        const subtitledPath = join(workDir, "merged-subtitled.mp4");
+        const escapedSubtitlePath =
+          this.escapeFfmpegFilterPath(subtitlesPath);
+        const subtitleStyle = this.buildSubtitleStyle(
+          renderConfig.subtitleStyle,
+          renderConfig.subtitleBottomOffset,
+        );
+        await this.exec(this.ffmpegBin, [
+          "-y",
+          "-i",
+          mergedPath,
+          "-vf",
+          `subtitles='${escapedSubtitlePath}':force_style='${subtitleStyle}'`,
+          "-an",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "21",
+          "-pix_fmt",
+          "yuv420p",
+          subtitledPath,
+        ]);
+        videoPath = subtitledPath;
+      }
+    }
+
+    const narrationWindow = this.buildNarrationWindow(
+      renderSubtitleTexts,
+      timeline,
+      transitionDurations,
+      finalDurationSec,
     );
 
-    const mergedPath = join(workDir, "merged.mp4");
-    await this.exec(this.ffmpegBin, [
-      "-y",
-      "-f",
-      "concat",
-      "-safe",
-      "0",
-      "-i",
-      listPath,
-      "-c",
-      "copy",
-      mergedPath,
-    ]);
-
-    if (!narrationUrl) {
-      return { outputPath: mergedPath, workDir };
+    let narrationPath: string | undefined;
+    if (narrationUrl) {
+      narrationPath = join(workDir, "narration.mp3");
+      await this.downloadBinary(narrationUrl, narrationPath, 20000);
     }
 
-    const narrationPath = join(workDir, "narration.mp3");
-    const narration = await axios.get<ArrayBuffer>(narrationUrl, {
-      responseType: "arraybuffer",
-      timeout: 20000,
-    });
-    await fs.writeFile(narrationPath, Buffer.from(narration.data));
+    let bgmPath: string | undefined;
+    if (renderConfig.bgmEnabled && finalDurationSec > 0.01) {
+      bgmPath = join(workDir, "bgm.m4a");
+      await this.generateBgmTrack(
+        bgmPath,
+        finalDurationSec,
+        renderConfig.bgmPreset,
+        renderConfig.bgmVolume,
+      );
+    }
+
+    const mixedAudioPath = join(workDir, "mix-audio.m4a");
+    await this.buildFinalAudioTrack(
+      mixedAudioPath,
+      finalDurationSec,
+      narrationPath,
+      bgmPath,
+      narrationWindow,
+    );
 
     const finalPath = join(workDir, "final.mp4");
     await this.exec(this.ffmpegBin, [
       "-y",
       "-i",
-      mergedPath,
+      videoPath,
       "-i",
-      narrationPath,
+      mixedAudioPath,
       "-map",
       "0:v:0",
       "-map",
@@ -1192,16 +1538,1004 @@ export class JobTaskProcessor extends WorkerHost {
     return { outputPath: finalPath, workDir };
   }
 
-  private exec(bin: string, args: string[]) {
+  private buildComposeRenderConfig(
+    transitionConfig: Prisma.JsonValue | null,
+    subtitleConfig: Prisma.JsonValue | null,
+  ): ComposeRenderConfig {
+    const transitionObject = this.asJsonObject(transitionConfig);
+    const subtitleObject = this.asJsonObject(subtitleConfig);
+    const requestedTemplateId = this.toTemplateId(transitionObject.templateId);
+    const template =
+      HOT_SHORT_VIDEO_TEMPLATES[requestedTemplateId ?? "motivation"];
+    const transitionType =
+      this.toTransitionType(transitionObject.transitionType) ??
+      template.transitionType;
+    const transitionDurationSec = this.clampNumber(
+      this.toNumber(transitionObject.transitionDurationSec) ??
+        template.transitionDurationSec,
+      0.1,
+      1.2,
+    );
+    const playbackRate = this.clampNumber(
+      this.toNumber(transitionObject.playbackRate) ?? 0.9,
+      0.72,
+      1.25,
+    );
+    const introEnabled = this.toBoolean(transitionObject.introEnabled) ?? true;
+    const introDurationSec = this.clampNumber(
+      this.toNumber(transitionObject.introDurationSec) ?? 1.2,
+      0.8,
+      4,
+    );
+    const introText = this.toString(transitionObject.introText);
+    const outroEnabled = this.toBoolean(transitionObject.outroEnabled) ?? true;
+    const outroDurationSec = this.clampNumber(
+      this.toNumber(transitionObject.outroDurationSec) ?? 1.2,
+      0.8,
+      4,
+    );
+    const outroText = this.toString(transitionObject.outroText);
+    const subtitleEnabled = this.toBoolean(subtitleObject.enabled) ?? true;
+    const subtitleStyle =
+      this.toSubtitleStyle(subtitleObject.style) ?? template.subtitleStyle;
+    const subtitleBottomOffset = this.clampNumber(
+      this.toNumber(subtitleObject.bottomOffset) ?? 64,
+      42,
+      120,
+    );
+    const bgmEnabled = this.toBoolean(transitionObject.bgmEnabled) ?? true;
+    const bgmPreset =
+      this.toBgmPreset(transitionObject.bgmPreset) ?? template.bgmPreset;
+    const bgmVolume = this.clampNumber(
+      this.toNumber(transitionObject.bgmVolume) ?? template.bgmVolume,
+      0,
+      1,
+    );
+
+    return {
+      template,
+      transitionType,
+      transitionDurationSec,
+      playbackRate,
+      introEnabled,
+      introDurationSec,
+      introText,
+      outroEnabled,
+      outroDurationSec,
+      outroText,
+      subtitleEnabled,
+      subtitleStyle,
+      subtitleBottomOffset,
+      bgmEnabled,
+      bgmPreset,
+      bgmVolume,
+    };
+  }
+
+  private asJsonObject(
+    value: Prisma.JsonValue | null | undefined,
+  ): Record<string, Prisma.JsonValue> {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return value as Record<string, Prisma.JsonValue>;
+    }
+    return {};
+  }
+
+  private toBoolean(value: Prisma.JsonValue | undefined) {
+    return typeof value === "boolean" ? value : undefined;
+  }
+
+  private toNumber(value: Prisma.JsonValue | undefined) {
+    return typeof value === "number" && Number.isFinite(value)
+      ? value
+      : undefined;
+  }
+
+  private toString(value: Prisma.JsonValue | undefined) {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  private toTemplateId(value: Prisma.JsonValue | undefined) {
+    if (typeof value !== "string") return undefined;
+    return value in HOT_SHORT_VIDEO_TEMPLATES
+      ? (value as ComposeTemplateId)
+      : undefined;
+  }
+
+  private toTransitionType(value: Prisma.JsonValue | undefined) {
+    if (
+      value === "cut" ||
+      value === "fade" ||
+      value === "smoothleft" ||
+      value === "circleopen"
+    ) {
+      return value;
+    }
+    return undefined;
+  }
+
+  private toSubtitleStyle(value: Prisma.JsonValue | undefined) {
+    if (value === "cinematic" || value === "minimal" || value === "headline") {
+      return value;
+    }
+    return undefined;
+  }
+
+  private toBgmPreset(value: Prisma.JsonValue | undefined) {
+    if (value === "uplift" || value === "focus" || value === "calm") {
+      return value;
+    }
+    return undefined;
+  }
+
+  private clampNumber(value: number, min: number, max: number) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  private normalizeSceneDuration(durationSec: number) {
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return 4;
+    return this.clampNumber(durationSec, 2.5, 8);
+  }
+
+  private normalizeRenderedSceneDuration(durationSec: number) {
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return 4;
+    return this.clampNumber(durationSec, 1.8, 12);
+  }
+
+  private buildTransitionDurations(
+    durations: number[],
+    transitionType: ComposeTransitionType,
+    requestedDurationSec: number,
+  ) {
+    if (transitionType === "cut") {
+      return Array(Math.max(0, durations.length - 1)).fill(0);
+    }
+
+    const durationsSafe = durations.map((value) => this.normalizeSceneDuration(value));
+    const transitionDurations: number[] = [];
+    for (let i = 0; i < durationsSafe.length - 1; i += 1) {
+      const maxAllowed =
+        Math.min(durationsSafe[i], durationsSafe[i + 1]) * 0.45;
+      transitionDurations.push(
+        this.clampNumber(requestedDurationSec, 0.12, Math.max(0.12, maxAllowed)),
+      );
+    }
+    return transitionDurations;
+  }
+
+  private buildSceneTimeline(
+    sceneDurations: number[],
+    transitionDurations: number[],
+  ) {
+    const timeline: Array<{ startSec: number; endSec: number }> = [];
+    for (let i = 0; i < sceneDurations.length; i += 1) {
+      const startSec =
+        i === 0
+          ? 0
+          : (timeline[i - 1]?.endSec ?? 0) - (transitionDurations[i - 1] ?? 0);
+      const endSec = startSec + sceneDurations[i];
+      timeline.push({
+        startSec: Math.max(0, startSec),
+        endSec: Math.max(startSec, endSec),
+      });
+    }
+    return timeline;
+  }
+
+  private async concatVideoTracks(clipPaths: string[], outputPath: string) {
+    const args = ["-y"];
+    for (const clipPath of clipPaths) {
+      args.push("-i", clipPath);
+    }
+    const filterGraph =
+      clipPaths.map((_, index) => `[${index}:v]`).join("") +
+      `concat=n=${clipPaths.length}:v=1:a=0[vout]`;
+    args.push(
+      "-filter_complex",
+      filterGraph,
+      "-map",
+      "[vout]",
+      "-an",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "20",
+      "-pix_fmt",
+      "yuv420p",
+      outputPath,
+    );
+    await this.exec(this.ffmpegBin, args);
+  }
+
+  private async xfadeVideoTracks(
+    clipPaths: string[],
+    sceneDurations: number[],
+    transitionDurations: number[],
+    transitionType: ComposeTransitionType,
+    outputPath: string,
+  ) {
+    const args = ["-y"];
+    for (const clipPath of clipPaths) {
+      args.push("-i", clipPath);
+    }
+
+    const transitions = transitionDurations;
+    const filterParts: string[] = [];
+    let previous = "[0:v]";
+    let timelineSec = sceneDurations[0] ?? 0;
+    for (let i = 1; i < clipPaths.length; i += 1) {
+      const transitionDuration = transitions[i - 1] ?? 0.2;
+      const offset = Math.max(0.01, timelineSec - transitionDuration);
+      const outputLabel = i === clipPaths.length - 1 ? "[vout]" : `[v${i}]`;
+      filterParts.push(
+        `${previous}[${i}:v]xfade=transition=${transitionType}:duration=${transitionDuration.toFixed(3)}:offset=${offset.toFixed(3)}${outputLabel}`,
+      );
+      timelineSec += (sceneDurations[i] ?? 0) - transitionDuration;
+      previous = outputLabel;
+    }
+
+    args.push(
+      "-filter_complex",
+      filterParts.join(";"),
+      "-map",
+      "[vout]",
+      "-an",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "20",
+      "-pix_fmt",
+      "yuv420p",
+      outputPath,
+    );
+    await this.exec(this.ffmpegBin, args);
+  }
+
+  private async buildBoundarySegmentClip(
+    sourcePath: string,
+    outputPath: string,
+    targetDurationSec: number,
+    sourceDurationSec: number,
+    templateId: ComposeTemplateId,
+    mode: "intro" | "outro",
+    text?: string,
+  ) {
+    const safeDuration = this.clampNumber(targetDurationSec, 0.8, 4);
+    const sourceSafeDuration = Math.max(0.1, sourceDurationSec);
+    const templateStyle = this.resolveBoundarySegmentTemplate(templateId, mode);
+    const startAtSec =
+      mode === "outro"
+        ? Math.max(0, sourceSafeDuration - safeDuration)
+        : 0;
+    const fadeInSec = Math.min(0.35, Math.max(0.12, safeDuration * 0.25));
+    const fadeOutSec = Math.min(0.4, Math.max(0.16, safeDuration * 0.28));
+    const fadeOutStart = Math.max(0.01, safeDuration - fadeOutSec);
+    const vibeFilter = templateStyle.vibeFilter;
+    const textValue = (text ?? "").trim() || templateStyle.defaultText;
+    const escapedText = textValue ? this.escapeDrawtextText(textValue) : "";
+    const drawBoxFilter = `,drawbox=x=0:y=${templateStyle.boxY}:w=iw:h=${templateStyle.boxH}:color=${templateStyle.boxColor}:t=fill`;
+    const drawTextFilter = escapedText
+      ? `,drawtext=fontcolor=white:fontsize=${templateStyle.fontSize}:borderw=2:bordercolor=black@0.58:x=(w-text_w)/2:y=${templateStyle.textY}:text='${escapedText}'`
+      : "";
+    const filter = [
+      "fps=30",
+      "scale=1080:1920:force_original_aspect_ratio=decrease",
+      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2",
+      vibeFilter,
+      templateStyle.extraFilter,
+      `fade=t=in:st=0:d=${fadeInSec.toFixed(2)}`,
+      `fade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutSec.toFixed(2)}`,
+    ]
+      .filter((item) => item && item.trim().length > 0)
+      .join(",");
+    const vf = `${filter}${drawBoxFilter}${drawTextFilter},format=yuv420p`;
+    const args = ["-y"];
+    if (startAtSec > 0.01) {
+      args.push("-ss", startAtSec.toFixed(3));
+    }
+    args.push(
+      "-i",
+      sourcePath,
+      "-t",
+      safeDuration.toFixed(3),
+      "-vf",
+      vf,
+      "-an",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "20",
+      outputPath,
+    );
+    await this.exec(this.ffmpegBin, args);
+  }
+
+  private resolveBoundarySegmentTemplate(
+    templateId: ComposeTemplateId,
+    mode: "intro" | "outro",
+  ) {
+    if (templateId === "knowledge") {
+      return {
+        vibeFilter:
+          mode === "intro"
+            ? "eq=contrast=1.06:brightness=-0.005:saturation=0.95,unsharp=5:5:0.45:3:3:0.15"
+            : "eq=contrast=1.02:brightness=-0.03:saturation=0.88,unsharp=5:5:0.35:3:3:0.1",
+        extraFilter: mode === "intro" ? "colorbalance=rs=0.03:gs=0.02:bs=-0.01" : "",
+        defaultText:
+          mode === "intro" ? "30秒讲清关键点" : "收藏这条，随时回看",
+        boxColor: mode === "intro" ? "0x0b1a2a@0.42" : "0x131313@0.46",
+        boxY: "ih*0.72",
+        boxH: "ih*0.28",
+        textY: "h*0.81",
+        fontSize: 46,
+      };
+    }
+    if (templateId === "daily_vlog") {
+      return {
+        vibeFilter:
+          mode === "intro"
+            ? "eq=contrast=1.03:brightness=0.01:saturation=1.1,hue=s=1.08,unsharp=5:5:0.38:3:3:0.1"
+            : "eq=contrast=1.0:brightness=-0.02:saturation=1.02,hue=s=1.05",
+        extraFilter: "",
+        defaultText:
+          mode === "intro" ? "今日高光，马上开始" : "关注我，明天继续更新",
+        boxColor: mode === "intro" ? "0x26180f@0.34" : "0x101010@0.44",
+        boxY: "ih*0.74",
+        boxH: "ih*0.26",
+        textY: "h*0.82",
+        fontSize: 44,
+      };
+    }
+    if (templateId === "cinematic") {
+      return {
+        vibeFilter:
+          mode === "intro"
+            ? "eq=contrast=1.12:brightness=-0.035:saturation=0.88,unsharp=5:5:0.5:3:3:0.18"
+            : "eq=contrast=1.08:brightness=-0.05:saturation=0.84,unsharp=5:5:0.35:3:3:0.12",
+        extraFilter: mode === "intro" ? "vignette=PI/5" : "",
+        defaultText:
+          mode === "intro" ? "沉浸式开场，请戴耳机" : "故事未完，下一集见",
+        boxColor: mode === "intro" ? "0x0a0a0a@0.44" : "0x000000@0.52",
+        boxY: "ih*0.73",
+        boxH: "ih*0.27",
+        textY: "h*0.81",
+        fontSize: 45,
+      };
+    }
+    return {
+      vibeFilter:
+        mode === "intro"
+          ? "eq=contrast=1.08:brightness=-0.01:saturation=1.08,unsharp=5:5:0.55:3:3:0.16"
+          : "eq=contrast=1.02:brightness=-0.035:saturation=0.92,unsharp=5:5:0.35:3:3:0.12",
+      extraFilter: "",
+      defaultText:
+        mode === "intro" ? "3秒进入状态，先别划走" : "点个关注，下一条更精彩",
+      boxColor: mode === "intro" ? "0x1a120b@0.38" : "0x0f0f0f@0.48",
+      boxY: "ih*0.73",
+      boxH: "ih*0.27",
+      textY: "h*0.81",
+      fontSize: 46,
+    };
+  }
+
+  private cleanSubtitleText(text: string) {
+    return text
+      .replace(/\r?\n+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  private resolveComposeNarrationText(
+    preferredText: string | null | undefined,
+    sceneTexts: string[],
+  ) {
+    const fromPreferred = this.cleanSubtitleText(preferredText ?? "");
+    if (fromPreferred) return fromPreferred;
+    const mergedScenes = this.cleanSubtitleText(
+      sceneTexts
+        .map((item) => this.cleanSubtitleText(item))
+        .filter((item) => item.length > 0)
+        .join("，"),
+    );
+    return mergedScenes || undefined;
+  }
+
+  private buildSubtitleEntriesForTimeline(
+    sceneInputs: ComposeSceneInput[],
+    timeline: Array<{ startSec: number; endSec: number }>,
+    transitionDurations: number[],
+  ) {
+    const entries: Array<{ text: string; startSec: number; endSec: number }> =
+      [];
+
+    for (let index = 0; index < sceneInputs.length; index += 1) {
+      const scene = sceneInputs[index];
+      const range = this.resolveSubtitleRangeForScene(
+        index,
+        timeline,
+        transitionDurations,
+      );
+      if (!range) continue;
+      const subtitleStartSec = range.startSec;
+      const subtitleEndSec = range.endSec;
+      const sceneText = this.cleanSubtitleText(scene.subtitleText);
+      if (!sceneText) continue;
+
+      const units = this.splitSubtitleUnits(sceneText, 22);
+      if (units.length === 0) continue;
+
+      const sceneDurationSec = Math.max(0.2, subtitleEndSec - subtitleStartSec);
+      const segDurationSec = sceneDurationSec / units.length;
+      for (let i = 0; i < units.length; i += 1) {
+        const startSec = subtitleStartSec + segDurationSec * i;
+        const endSec =
+          i === units.length - 1
+            ? subtitleEndSec
+            : subtitleStartSec + segDurationSec * (i + 1);
+        const wrapped = this.wrapSubtitleLines(units[i], 11, 2);
+        if (!wrapped) continue;
+        entries.push({
+          text: wrapped,
+          startSec,
+          endSec,
+        });
+      }
+    }
+
+    const sorted = [...entries].sort((a, b) => a.startSec - b.startSec);
+    const nonOverlapped: Array<{ text: string; startSec: number; endSec: number }> =
+      [];
+    for (const current of sorted) {
+      const prev = nonOverlapped[nonOverlapped.length - 1];
+      const safeGapSec = 0.02;
+      const minDurationSec = 0.16;
+      const startSec = prev
+        ? Math.max(current.startSec, prev.endSec + safeGapSec)
+        : current.startSec;
+      const endSec = Math.max(startSec + minDurationSec, current.endSec);
+      nonOverlapped.push({
+        text: current.text,
+        startSec,
+        endSec,
+      });
+    }
+
+    return nonOverlapped.filter((item) => item.endSec > item.startSec);
+  }
+
+  private resolveSubtitleRangeForScene(
+    index: number,
+    timeline: Array<{ startSec: number; endSec: number }>,
+    transitionDurations: number[],
+  ) {
+    const range = timeline[index];
+    if (!range || range.endSec <= range.startSec) {
+      return null;
+    }
+    const prevOverlap =
+      index > 0 ? Math.max(0, transitionDurations[index - 1] ?? 0) : 0;
+    const nextOverlap =
+      index < timeline.length - 1 ? Math.max(0, transitionDurations[index] ?? 0) : 0;
+    // Keep only the middle part of each cross-fade in subtitles:
+    // previous scene text fades out before midpoint; next scene text fades in after midpoint.
+    let subtitleStartSec =
+      index > 0 ? range.startSec + prevOverlap * 0.5 : range.startSec;
+    let subtitleEndSec =
+      index < timeline.length - 1
+        ? range.endSec - nextOverlap * 0.5
+        : range.endSec;
+    if (subtitleEndSec - subtitleStartSec < 0.2) {
+      subtitleStartSec = range.startSec;
+      subtitleEndSec = range.endSec;
+    }
+    return {
+      startSec: Math.max(0, subtitleStartSec),
+      endSec: Math.max(subtitleStartSec, subtitleEndSec),
+    };
+  }
+
+  private buildNarrationWindow(
+    subtitleTexts: string[],
+    timeline: Array<{ startSec: number; endSec: number }>,
+    transitionDurations: number[],
+    finalDurationSec: number,
+  ) {
+    let startSec: number | undefined;
+    let endSec: number | undefined;
+    for (let index = 0; index < subtitleTexts.length; index += 1) {
+      const subtitleText = this.cleanSubtitleText(subtitleTexts[index] ?? "");
+      if (!subtitleText) continue;
+      const range = this.resolveSubtitleRangeForScene(
+        index,
+        timeline,
+        transitionDurations,
+      );
+      if (!range) continue;
+      startSec = startSec === undefined ? range.startSec : Math.min(startSec, range.startSec);
+      endSec = endSec === undefined ? range.endSec : Math.max(endSec, range.endSec);
+    }
+
+    if (startSec === undefined || endSec === undefined || endSec <= startSec + 0.05) {
+      return undefined;
+    }
+
+    const clampedStart = this.clampNumber(startSec, 0, Math.max(0, finalDurationSec - 0.2));
+    const clampedEnd = this.clampNumber(
+      endSec,
+      clampedStart + 0.2,
+      Math.max(clampedStart + 0.2, finalDurationSec),
+    );
+    return {
+      startSec: clampedStart,
+      endSec: clampedEnd,
+    };
+  }
+
+  private splitSubtitleUnits(text: string, maxCharsPerUnit: number) {
+    const normalized = this.cleanSubtitleText(text);
+    if (!normalized) return [];
+
+    const phraseCandidates = normalized
+      .split(/(?<=[。！？!?；;：:，,、])/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    const phrases = phraseCandidates.length > 0 ? phraseCandidates : [normalized];
+
+    const units: string[] = [];
+    let current = "";
+    for (const phrase of phrases) {
+      if (!current) {
+        current = phrase;
+        continue;
+      }
+
+      if (this.stringDisplayLength(current + phrase) <= maxCharsPerUnit) {
+        current += phrase;
+      } else {
+        units.push(current);
+        current = phrase;
+      }
+    }
+    if (current) {
+      units.push(current);
+    }
+
+    const normalizedUnits: string[] = [];
+    for (const unit of units) {
+      if (this.stringDisplayLength(unit) <= maxCharsPerUnit) {
+        normalizedUnits.push(unit);
+        continue;
+      }
+      let tmp = "";
+      for (const char of unit) {
+        if (
+          tmp &&
+          this.stringDisplayLength(tmp + char) > maxCharsPerUnit
+        ) {
+          normalizedUnits.push(tmp);
+          tmp = char;
+        } else {
+          tmp += char;
+        }
+      }
+      if (tmp) {
+        normalizedUnits.push(tmp);
+      }
+    }
+
+    return normalizedUnits
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+
+  private wrapSubtitleLines(
+    text: string,
+    maxCharsPerLine: number,
+    maxLines: number,
+  ) {
+    const normalized = this.cleanSubtitleText(text);
+    if (!normalized) return "";
+
+    const lines: string[] = [];
+    let line = "";
+    for (const char of normalized) {
+      if (
+        line &&
+        this.stringDisplayLength(line + char) > maxCharsPerLine
+      ) {
+        lines.push(line);
+        line = char;
+      } else {
+        line += char;
+      }
+    }
+    if (line) {
+      lines.push(line);
+    }
+
+    if (lines.length <= maxLines) {
+      return lines.join("\n");
+    }
+
+    const kept = lines.slice(0, maxLines);
+    const mergedTail = lines.slice(maxLines - 1).join("");
+    kept[maxLines - 1] = this.truncateByDisplayLength(
+      mergedTail,
+      maxCharsPerLine,
+    );
+    return kept.join("\n");
+  }
+
+  private truncateByDisplayLength(text: string, maxChars: number) {
+    let result = "";
+    for (const char of text) {
+      if (this.stringDisplayLength(result + char) > maxChars) {
+        break;
+      }
+      result += char;
+    }
+    return result;
+  }
+
+  private stringDisplayLength(value: string) {
+    let length = 0;
+    for (const char of value) {
+      if (/[a-zA-Z0-9]/.test(char)) {
+        length += 0.56;
+      } else if (/\s/.test(char)) {
+        length += 0.3;
+      } else {
+        length += 1;
+      }
+    }
+    return length;
+  }
+
+  private buildSrtContent(
+    entries: Array<{ text: string; startSec: number; endSec: number }>,
+  ) {
+    return entries
+      .map((entry, index) => {
+        const safeEnd = Math.max(entry.startSec + 0.2, entry.endSec - 0.05);
+        return [
+          String(index + 1),
+          `${this.toSrtTimestamp(entry.startSec)} --> ${this.toSrtTimestamp(safeEnd)}`,
+          entry.text,
+        ].join("\n");
+      })
+      .join("\n\n");
+  }
+
+  private toSrtTimestamp(seconds: number) {
+    const totalMs = Math.max(0, Math.round(seconds * 1000));
+    const ms = totalMs % 1000;
+    const totalSec = Math.floor(totalMs / 1000);
+    const sec = totalSec % 60;
+    const totalMin = Math.floor(totalSec / 60);
+    const min = totalMin % 60;
+    const hour = Math.floor(totalMin / 60);
+    return `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+  }
+
+  private buildSubtitleStyle(
+    style: ComposeSubtitleStyle,
+    bottomOffset: number,
+  ) {
+    const marginV = Math.round(this.clampNumber(bottomOffset, 42, 120));
+    if (style === "minimal") {
+      return `FontName=Arial,FontSize=14,PrimaryColour=&H00FFFFFF,OutlineColour=&H001E1E1E,BorderStyle=1,Outline=1,Shadow=0,Alignment=2,MarginL=48,MarginR=48,MarginV=${marginV},WrapStyle=0`;
+    }
+    if (style === "headline") {
+      return `FontName=Arial,FontSize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00242008,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginL=42,MarginR=42,MarginV=${marginV},WrapStyle=0`;
+    }
+    return `FontName=Arial,FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H00282828,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginL=44,MarginR=44,MarginV=${marginV},WrapStyle=0`;
+  }
+
+  private escapeFfmpegFilterPath(path: string) {
+    return path
+      .replace(/\\/g, "\\\\")
+      .replace(/:/g, "\\:")
+      .replace(/'/g, "\\'");
+  }
+
+  private escapeDrawtextText(text: string) {
+    return text
+      .replace(/\\/g, "\\\\")
+      .replace(/:/g, "\\:")
+      .replace(/'/g, "\\'")
+      .replace(/,/g, "\\,")
+      .replace(/\[/g, "\\[")
+      .replace(/\]/g, "\\]")
+      .replace(/%/g, "\\%");
+  }
+
+  private async generateBgmTrack(
+    outputPath: string,
+    durationSec: number,
+    preset: ComposeBgmPreset,
+    volume: number,
+  ) {
+    const source = this.buildBgmSignalSource(preset);
+    await this.exec(this.ffmpegBin, [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      source,
+      "-t",
+      String(Math.max(0.5, durationSec)),
+      "-af",
+      `volume=${this.clampNumber(volume, 0, 1).toFixed(3)}`,
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      outputPath,
+    ]);
+  }
+
+  private buildBgmSignalSource(preset: ComposeBgmPreset) {
+    if (preset === "uplift") {
+      return "aevalsrc=0.045*sin(2*PI*110*t)*(0.6+0.4*sin(2*PI*2*t))+0.02*sin(2*PI*330*t):s=44100";
+    }
+    if (preset === "focus") {
+      return "aevalsrc=0.035*sin(2*PI*176*t)+0.015*sin(2*PI*264*t):s=44100";
+    }
+    return "aevalsrc=0.03*sin(2*PI*196*t)+0.02*sin(2*PI*294*t):s=44100";
+  }
+
+  private async buildFinalAudioTrack(
+    outputPath: string,
+    durationSec: number,
+    narrationPath?: string,
+    bgmPath?: string,
+    narrationWindow?: { startSec: number; endSec: number },
+  ) {
+    const safeDuration = Math.max(0.5, durationSec);
+    const narrationStartSec = this.clampNumber(
+      narrationWindow?.startSec ?? 0,
+      0,
+      Math.max(0, safeDuration - 0.1),
+    );
+    const narrationTargetDuration = this.clampNumber(
+      (narrationWindow?.endSec ?? safeDuration) - narrationStartSec,
+      0.3,
+      Math.max(0.3, safeDuration - narrationStartSec),
+    );
+
+    if (narrationPath && bgmPath) {
+      const narrationFilter = await this.buildNarrationFilterChain(
+        narrationPath,
+        narrationStartSec,
+        narrationTargetDuration,
+        safeDuration,
+      );
+      const bgmFadeOutStart = Math.max(0, safeDuration - 0.45).toFixed(2);
+      await this.exec(this.ffmpegBin, [
+        "-y",
+        "-i",
+        narrationPath,
+        "-i",
+        bgmPath,
+        "-filter_complex",
+        `[0:a]${narrationFilter},alimiter=limit=0.97,asplit=2[a0mix][a0duck];[1:a]volume=1.28,afade=t=in:ss=0:d=0.35,afade=t=out:st=${bgmFadeOutStart}:d=0.45,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[a1];[a1][a0duck]sidechaincompress=threshold=0.04:ratio=7:attack=16:release=220:makeup=1.25:mix=1[bgmduck];[a0mix][bgmduck]amix=inputs=2:duration=longest:dropout_transition=2,alimiter=limit=0.95,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[aout]`,
+        "-map",
+        "[aout]",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "aac",
+        outputPath,
+      ]);
+      return;
+    }
+
+    if (narrationPath) {
+      const narrationFilter = await this.buildNarrationFilterChain(
+        narrationPath,
+        narrationStartSec,
+        narrationTargetDuration,
+        safeDuration,
+      );
+      await this.exec(this.ffmpegBin, [
+        "-y",
+        "-i",
+        narrationPath,
+        "-filter_complex",
+        `[0:a]${narrationFilter}[aout]`,
+        "-map",
+        "[aout]",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "aac",
+        outputPath,
+      ]);
+      return;
+    }
+
+    if (bgmPath) {
+      await this.exec(this.ffmpegBin, [
+        "-y",
+        "-i",
+        bgmPath,
+        "-t",
+        String(safeDuration),
+        "-c:a",
+        "aac",
+        outputPath,
+      ]);
+      return;
+    }
+
+    await this.exec(this.ffmpegBin, [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=channel_layout=stereo:sample_rate=44100",
+      "-t",
+      String(safeDuration),
+      "-c:a",
+      "aac",
+      outputPath,
+    ]);
+  }
+
+  private async buildNarrationFilterChain(
+    narrationPath: string,
+    startSec: number,
+    targetDurationSec: number,
+    safeDuration: number,
+  ) {
+    const filters: string[] = ["aresample=44100", "asetpts=PTS-STARTPTS"];
+    const sourceDuration = await this.probeMediaDurationSec(narrationPath);
+    if (sourceDuration && sourceDuration > 0.1 && targetDurationSec > 0.1) {
+      const speed = this.clampNumber(sourceDuration / targetDurationSec, 0.5, 4);
+      if (Math.abs(speed - 1) > 0.05) {
+        filters.push(...this.buildAtempoFilters(speed));
+      }
+    }
+    filters.push(`atrim=0:${targetDurationSec.toFixed(3)}`);
+    if (startSec > 0.01) {
+      const delayMs = Math.round(startSec * 1000);
+      filters.push(`adelay=${delayMs}|${delayMs}`);
+    }
+    filters.push(
+      `apad=whole_dur=${safeDuration.toFixed(3)}`,
+      `atrim=0:${safeDuration.toFixed(3)}`,
+      "asetpts=PTS-STARTPTS",
+      "volume=1.05",
+    );
+    return filters.join(",");
+  }
+
+  private buildAtempoFilters(speed: number) {
+    const filters: string[] = [];
+    let remain = speed;
+    while (remain > 2) {
+      filters.push("atempo=2");
+      remain /= 2;
+    }
+    while (remain < 0.5) {
+      filters.push("atempo=0.5");
+      remain /= 0.5;
+    }
+    filters.push(`atempo=${remain.toFixed(4)}`);
+    return filters;
+  }
+
+  private async probeMediaDurationSec(filePath: string): Promise<number | undefined> {
+    const candidates = [
+      this.ffmpegBin,
+      ...this.ffmpegFallbackBins.filter((item) => item !== this.ffmpegBin),
+    ];
+    for (const candidate of candidates) {
+      try {
+        const { stderr, stdout } = await this.execRaw(candidate, ["-i", filePath], true);
+        const merged = `${stderr}\n${stdout}`;
+        const match = merged.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        if (!match) continue;
+        const hour = Number(match[1] ?? "0");
+        const minute = Number(match[2] ?? "0");
+        const second = Number(match[3] ?? "0");
+        const duration = hour * 3600 + minute * 60 + second;
+        if (Number.isFinite(duration) && duration > 0) {
+          return duration;
+        }
+      } catch {
+        // Continue trying other candidates.
+      }
+    }
+    return undefined;
+  }
+
+  private async downloadBinary(url: string, outputPath: string, timeout: number) {
+    const response = await axios.get<ArrayBuffer>(url, {
+      responseType: "arraybuffer",
+      timeout,
+    });
+    await fs.writeFile(outputPath, Buffer.from(response.data));
+  }
+
+  private async exec(bin: string, args: string[]) {
+    const candidates = [bin, ...this.ffmpegFallbackBins.filter((item) => item !== bin)];
+    let lastMissingError: Error | null = null;
+
+    for (const candidate of candidates) {
+      try {
+        await this.execSingle(candidate, args);
+        return;
+      } catch (error) {
+        if (isFfmpegNotFoundError(error)) {
+          lastMissingError = normalizeFfmpegSpawnError(error, candidate);
+          continue;
+        }
+        throw normalizeFfmpegSpawnError(error, candidate);
+      }
+    }
+
+    throw (
+      lastMissingError ??
+      new Error(`ffmpeg binary not found. attempted bins: ${candidates.join(", ")}`)
+    );
+  }
+
+  private async execRaw(bin: string, args: string[], allowFailure = false) {
+    return new Promise<{ code: number; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.on("error", (error) => {
+          if (allowFailure) {
+            resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` });
+            return;
+          }
+          reject(error);
+        });
+        child.on("close", (code) => {
+          const safeCode = code ?? -1;
+          if (safeCode !== 0 && !allowFailure) {
+            reject(
+              new Error(
+                stderr || stdout || `${bin} ${args.join(" ")} failed with ${safeCode}`,
+              ),
+            );
+            return;
+          }
+          resolve({ code: safeCode, stdout, stderr });
+        });
+      },
+    );
+  }
+
+  private execSingle(bin: string, args: string[]) {
     return new Promise<void>((resolve, reject) => {
       const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
       let stderr = "";
       child.stderr.on("data", (chunk) => {
         stderr += chunk.toString();
       });
-      child.on("error", (error) => {
-        reject(normalizeFfmpegSpawnError(error, bin));
-      });
+      child.on("error", reject);
       child.on("close", (code) => {
         if (code === 0) {
           resolve();

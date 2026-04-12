@@ -1,4 +1,4 @@
-import { IsIn, IsObject, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsIn, IsNumber, IsObject, IsOptional, IsString, Max, Min } from 'class-validator';
 
 export class CreateCompositionDto {
   @IsOptional()
@@ -20,4 +20,14 @@ export class CreateCompositionDto {
   @IsOptional()
   @IsString()
   voice?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  previewOnly?: boolean;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(3)
+  @Max(5)
+  previewDurationSec?: number;
 }

@@ -6,7 +6,7 @@ import {
 import { ConfigService } from "@nestjs/config";
 import axios from "axios";
 import { spawn } from "child_process";
-import { homedir } from "os";
+import { homedir, tmpdir } from "os";
 import { join } from "path";
 import {
   AsrInput,
@@ -19,7 +19,11 @@ import {
   GenerateVideoInput,
   RewriteScriptInput,
   TtsInput,
+  TtsResult,
 } from "./types/model-gateway.types";
+import { randomUUID } from "crypto";
+import { readFile, unlink } from "fs/promises";
+import { EdgeTTS } from "node-edge-tts";
 
 @Injectable()
 export class ModelGatewayService {
@@ -468,12 +472,87 @@ export class ModelGatewayService {
     return { text, raw: response.data };
   }
 
-  async tts(input: TtsInput) {
+  async tts(input: TtsInput): Promise<TtsResult> {
+    const providers = this.resolveTtsProviders();
+    const failures: string[] = [];
+    for (const provider of providers) {
+      try {
+        if (provider === "doubao") {
+          return await this.ttsWithDoubao(input);
+        }
+        if (provider === "elevenlabs") {
+          return await this.ttsWithElevenLabs(input);
+        }
+        if (provider === "edge-tts") {
+          return await this.ttsWithEdge(input);
+        }
+      } catch (error) {
+        const message = this.formatProviderError(error);
+        failures.push(`${provider}: ${message}`);
+      }
+    }
+
+    throw new InternalServerErrorException(
+      failures.length > 0
+        ? `TTS failed for all providers: ${failures.join(" | ")}`
+        : "TTS failed: no available provider",
+    );
+  }
+
+  async ttsCapabilities() {
+    const providers = this.resolveTtsProviders();
+    return {
+      available: providers.length > 0,
+      providers,
+      preferredProvider: providers[0] ?? null,
+      voiceOptions: this.resolveTtsVoiceOptions(providers[0]),
+    };
+  }
+
+  private resolveTtsProviders(): Array<"doubao" | "elevenlabs" | "edge-tts"> {
+    const provider = (
+      this.configService.get<string>("TTS_PROVIDER") ?? "auto"
+    ).trim().toLowerCase();
+    const hasDoubaoTts = Boolean(
+      this.configService.get<string>("DOUBAO_TTS_ENDPOINT")?.trim() &&
+        this.configService.get<string>("DOUBAO_API_KEY")?.trim(),
+    );
+    const hasElevenLabs = Boolean(
+      this.configService.get<string>("ELEVENLABS_API_KEY")?.trim(),
+    );
+    const edgeEnabledRaw = (
+      this.configService.get<string>("TTS_EDGE_ENABLED") ?? "true"
+    ).trim().toLowerCase();
+    const edgeEnabled = !["0", "false", "off"].includes(edgeEnabledRaw);
+    if (provider === "doubao") {
+      return hasDoubaoTts ? ["doubao"] : [];
+    }
+    if (provider === "elevenlabs" || provider === "eleven") {
+      return hasElevenLabs ? ["elevenlabs"] : [];
+    }
+    if (provider === "edge" || provider === "edge-tts") {
+      return edgeEnabled ? ["edge-tts"] : [];
+    }
+    const providers: Array<"doubao" | "elevenlabs" | "edge-tts"> = [];
+    if (hasDoubaoTts) {
+      providers.push("doubao");
+    }
+    if (hasElevenLabs) {
+      providers.push("elevenlabs");
+    }
+    if (edgeEnabled) {
+      providers.push("edge-tts");
+    }
+    return providers;
+  }
+
+  private async ttsWithDoubao(input: TtsInput): Promise<TtsResult> {
     const endpoint = this.required("DOUBAO_TTS_ENDPOINT");
     const apiKey = this.required("DOUBAO_API_KEY");
+    const voice = this.resolveDoubaoTtsVoice(input.voice);
     const response = await axios.post(
       endpoint,
-      { text: input.text, voice: input.voice ?? "female_zh" },
+      { text: input.text, voice },
       { headers: { Authorization: `Bearer ${apiKey}` } },
     );
 
@@ -486,7 +565,297 @@ export class ModelGatewayService {
       throw new InternalServerErrorException("TTS response missing audio url");
     }
 
-    return { audioUrl, raw: response.data };
+    return { provider: "doubao", audioUrl, raw: response.data };
+  }
+
+  private async ttsWithElevenLabs(input: TtsInput): Promise<TtsResult> {
+    const apiKey = this.configService.get<string>("ELEVENLABS_API_KEY")?.trim();
+    if (!apiKey) {
+      throw new InternalServerErrorException("Missing env: ELEVENLABS_API_KEY");
+    }
+    const text = input.text?.trim();
+    if (!text) {
+      throw new InternalServerErrorException("TTS text is empty");
+    }
+    const voiceId = this.resolveElevenLabsVoiceId(input.voice);
+    const modelId =
+      this.configService.get<string>("ELEVENLABS_MODEL_ID")?.trim() ||
+      "eleven_multilingual_v2";
+    const outputFormat =
+      this.configService.get<string>("ELEVENLABS_OUTPUT_FORMAT")?.trim() ||
+      "mp3_44100_128";
+    const baseUrl =
+      this.configService.get<string>("ELEVENLABS_TTS_BASE_URL")?.trim() ||
+      "https://api.elevenlabs.io/v1/text-to-speech";
+    const response = await axios.post<ArrayBuffer>(
+      `${baseUrl.replace(/\/+$/, "")}/${voiceId}`,
+      {
+        text,
+        model_id: modelId,
+        output_format: outputFormat,
+        voice_settings: {
+          stability: 0.36,
+          similarity_boost: 0.78,
+          style: 0.42,
+          speaker_boost: true,
+        },
+      },
+      {
+        responseType: "arraybuffer",
+        timeout: this.modelHttpTimeoutMs(),
+        headers: {
+          "xi-api-key": apiKey,
+          Accept: "audio/mpeg",
+          "Content-Type": "application/json",
+        },
+      },
+    );
+    const audioBuffer = Buffer.from(response.data);
+    if (!audioBuffer.length) {
+      throw new InternalServerErrorException(
+        "ElevenLabs TTS response missing audio data",
+      );
+    }
+    return {
+      provider: "elevenlabs",
+      audioBuffer,
+      mimeType: "audio/mpeg",
+      filename: `narration-elevenlabs-${Date.now()}.mp3`,
+      raw: {
+        voiceId,
+        modelId,
+        outputFormat,
+      },
+    };
+  }
+
+  private async ttsWithEdge(input: TtsInput): Promise<TtsResult> {
+    const text = input.text?.trim();
+    if (!text) {
+      throw new InternalServerErrorException("TTS text is empty");
+    }
+    const profile = this.resolveEdgeTtsProfile(input.voice);
+    const voice = profile.voice;
+    const lang = this.resolveEdgeTtsLang(voice);
+    const outputPath = join(tmpdir(), `video-gen-tts-${randomUUID()}.mp3`);
+    const tts = new EdgeTTS({
+      voice,
+      lang,
+      outputFormat: "audio-24khz-48kbitrate-mono-mp3",
+      rate: profile.rate,
+      pitch: profile.pitch,
+      volume: profile.volume,
+      timeout: this.modelHttpTimeoutMs(),
+    });
+
+    try {
+      await tts.ttsPromise(text, outputPath);
+      const audioBuffer = await readFile(outputPath);
+      if (!audioBuffer.length) {
+        throw new Error("edge-tts returned empty audio buffer");
+      }
+      return {
+        provider: "edge-tts",
+        audioBuffer,
+        mimeType: "audio/mpeg",
+        filename: `narration-${Date.now()}.mp3`,
+        raw: {
+          voice,
+          lang,
+          profileKey: profile.key,
+          profileLabel: profile.label,
+          rate: profile.rate,
+          pitch: profile.pitch,
+          volume: profile.volume,
+        },
+      };
+    } finally {
+      await unlink(outputPath).catch(() => undefined);
+    }
+  }
+
+  private resolveEdgeTtsProfile(voice?: string) {
+    const defaultRate =
+      this.configService.get<string>("EDGE_TTS_DEFAULT_RATE")?.trim() || "-6%";
+    const defaultPitch =
+      this.configService.get<string>("EDGE_TTS_DEFAULT_PITCH")?.trim() ||
+      "default";
+    const defaultVolume =
+      this.configService.get<string>("EDGE_TTS_DEFAULT_VOLUME")?.trim() ||
+      "+4%";
+    const configuredDefaultVoice =
+      this.configService.get<string>("EDGE_TTS_DEFAULT_VOICE")?.trim() ||
+      "zh-CN-XiaoyiNeural";
+    const presets: Record<
+      string,
+      {
+        key: string;
+        label: string;
+        voice: string;
+        rate: string;
+        pitch: string;
+        volume: string;
+      }
+    > = {
+      female_warm_zh: {
+        key: "female_warm_zh",
+        label: "温暖女声（情感）",
+        voice: "zh-CN-XiaoyiNeural",
+        rate: "-9%",
+        pitch: "+0Hz",
+        volume: "+5%",
+      },
+      female_story_zh: {
+        key: "female_story_zh",
+        label: "叙事女声（治愈）",
+        voice: "zh-CN-XiaoxiaoNeural",
+        rate: "-7%",
+        pitch: "+2Hz",
+        volume: "+4%",
+      },
+      male_calm_zh: {
+        key: "male_calm_zh",
+        label: "沉稳男声（温厚）",
+        voice: "zh-CN-YunxiNeural",
+        rate: "-10%",
+        pitch: "-2Hz",
+        volume: "+5%",
+      },
+      female_neutral_zh: {
+        key: "female_neutral_zh",
+        label: "标准女声",
+        voice: "zh-CN-XiaoxiaoNeural",
+        rate: defaultRate,
+        pitch: defaultPitch,
+        volume: defaultVolume,
+      },
+      male_neutral_zh: {
+        key: "male_neutral_zh",
+        label: "标准男声",
+        voice: "zh-CN-YunxiNeural",
+        rate: defaultRate,
+        pitch: defaultPitch,
+        volume: defaultVolume,
+      },
+    };
+    const alias: Record<string, string> = {
+      female_zh: "female_warm_zh",
+      female_zh_cn: "female_warm_zh",
+      female: "female_warm_zh",
+      male_zh: "male_calm_zh",
+      male_zh_cn: "male_calm_zh",
+      male: "male_calm_zh",
+    };
+    const normalized = voice?.trim();
+    if (!normalized) {
+      return presets.female_warm_zh;
+    }
+    const key = normalized.toLowerCase();
+    const presetKey = alias[key] ?? key;
+    if (presets[presetKey]) {
+      return presets[presetKey];
+    }
+    if (normalized.startsWith("edge:")) {
+      const customVoice = normalized.slice("edge:".length).trim();
+      if (customVoice) {
+        return {
+          key: "custom",
+          label: "自定义 Edge 声音",
+          voice: customVoice,
+          rate: defaultRate,
+          pitch: defaultPitch,
+          volume: defaultVolume,
+        };
+      }
+    }
+    return {
+      key: "custom",
+      label: "自定义 Edge 声音",
+      voice: normalized || configuredDefaultVoice,
+      rate: defaultRate,
+      pitch: defaultPitch,
+      volume: defaultVolume,
+    };
+  }
+
+  private resolveTtsVoiceOptions(
+    preferredProvider?: "doubao" | "elevenlabs" | "edge-tts",
+  ) {
+    if (preferredProvider === "elevenlabs") {
+      return [
+        { value: "female_warm_zh", label: "情感女声（推荐）" },
+        { value: "male_calm_zh", label: "沉稳男声（推荐）" },
+        { value: "female_neutral_zh", label: "标准女声" },
+        { value: "male_neutral_zh", label: "标准男声" },
+      ];
+    }
+    if (preferredProvider === "doubao") {
+      return [
+        { value: "female_zh", label: "女声（柔和）" },
+        { value: "male_zh", label: "男声（沉稳）" },
+      ];
+    }
+    return [
+      { value: "female_warm_zh", label: "温暖女声（情感）" },
+      { value: "female_story_zh", label: "叙事女声（治愈）" },
+      { value: "male_calm_zh", label: "沉稳男声（温厚）" },
+      { value: "female_neutral_zh", label: "标准女声" },
+      { value: "male_neutral_zh", label: "标准男声" },
+    ];
+  }
+
+  private resolveDoubaoTtsVoice(voice?: string) {
+    const normalized = voice?.trim().toLowerCase();
+    const alias: Record<string, string> = {
+      female_warm_zh: "female_zh",
+      female_story_zh: "female_zh",
+      female_neutral_zh: "female_zh",
+      female_zh: "female_zh",
+      male_calm_zh: "male_zh",
+      male_neutral_zh: "male_zh",
+      male_zh: "male_zh",
+      female: "female_zh",
+      male: "male_zh",
+    };
+    if (!normalized) return "female_zh";
+    return alias[normalized] ?? "female_zh";
+  }
+
+  private resolveElevenLabsVoiceId(voice?: string) {
+    const configured =
+      this.configService.get<string>("ELEVENLABS_VOICE_ID")?.trim() ||
+      "EXAVITQu4vr4xnSDxMaL";
+    const normalized = voice?.trim();
+    if (!normalized) {
+      return configured;
+    }
+    const alias: Record<string, string> = {
+      female_warm_zh: configured,
+      female_story_zh: configured,
+      female_neutral_zh: configured,
+      female_zh: configured,
+      male_calm_zh: configured,
+      male_neutral_zh: configured,
+      male_zh: configured,
+      female: configured,
+      male: configured,
+    };
+    if (alias[normalized.toLowerCase()]) {
+      return alias[normalized.toLowerCase()];
+    }
+    if (normalized.startsWith("eleven:")) {
+      const custom = normalized.slice("eleven:".length).trim();
+      if (custom) return custom;
+    }
+    return configured;
+  }
+
+  private resolveEdgeTtsLang(voice: string): string {
+    const match = voice.match(/^[a-z]{2}-[A-Z]{2}/);
+    if (match) {
+      return match[0];
+    }
+    return "zh-CN";
   }
 
   private required(key: string): string {

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { FormEvent, MouseEvent, useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { apiRequest } from "@/lib/api";
+import { API_BASE_URL, apiRequest, getToken } from "@/lib/api";
 import {
   IconBack,
   IconClip,
@@ -43,6 +43,7 @@ type EpisodeDetail = {
   scenes: Array<{
     id: string;
     sceneIndex: number;
+    durationSec?: number;
     scriptText: string;
     keyframePrompt?: string | null;
     keyframePromptConfirmed?: boolean;
@@ -72,6 +73,7 @@ type EpisodeDetail = {
   compositions: Array<{
     id: string;
     status: string;
+    transitionConfig?: Record<string, unknown> | null;
     output?: { id: string } | null;
   }>;
 };
@@ -226,13 +228,133 @@ function buildDefaultKeyframePrompt(sceneText: string, style?: string) {
   ].join("\n");
 }
 
+type ComposeTemplateId =
+  | "motivation"
+  | "knowledge"
+  | "daily_vlog"
+  | "cinematic";
+type ComposeTransitionType = "cut" | "fade" | "smoothleft" | "circleopen";
+type ComposeSubtitleStyle = "cinematic" | "minimal" | "headline";
+type ComposeBgmPreset = "uplift" | "focus" | "calm";
+
+type ComposeTemplateOption = {
+  id: ComposeTemplateId;
+  title: string;
+  description: string;
+  transitionType: ComposeTransitionType;
+  transitionDurationSec: number;
+  subtitleStyle: ComposeSubtitleStyle;
+  bgmPreset: ComposeBgmPreset;
+  bgmVolume: number;
+};
+
+type ComposeTtsVoiceOption = {
+  value: string;
+  label: string;
+};
+
+const COMPOSE_TEMPLATE_OPTIONS: ComposeTemplateOption[] = [
+  {
+    id: "motivation",
+    title: "励志成长（热门）",
+    description: "热门励志开场+收束片尾，情绪递进更有张力。",
+    transitionType: "fade",
+    transitionDurationSec: 0.36,
+    subtitleStyle: "headline",
+    bgmPreset: "uplift",
+    bgmVolume: 0.4,
+  },
+  {
+    id: "knowledge",
+    title: "知识表达（热门）",
+    description: "热门知识模板，片头钩子更直接，片尾引导收藏。",
+    transitionType: "smoothleft",
+    transitionDurationSec: 0.28,
+    subtitleStyle: "minimal",
+    bgmPreset: "focus",
+    bgmVolume: 0.34,
+  },
+  {
+    id: "daily_vlog",
+    title: "日常Vlog（热门）",
+    description: "热门Vlog片头片尾，轻快自然，陪伴感更强。",
+    transitionType: "circleopen",
+    transitionDurationSec: 0.26,
+    subtitleStyle: "cinematic",
+    bgmPreset: "calm",
+    bgmVolume: 0.36,
+  },
+  {
+    id: "cinematic",
+    title: "电影叙事（热门）",
+    description: "热门电影感开场与收尾，沉浸氛围更明显。",
+    transitionType: "fade",
+    transitionDurationSec: 0.45,
+    subtitleStyle: "cinematic",
+    bgmPreset: "calm",
+    bgmVolume: 0.3,
+  },
+];
+
+const DEFAULT_COMPOSE_TTS_VOICE_OPTIONS: ComposeTtsVoiceOption[] = [
+  { value: "female_warm_zh", label: "温暖女声（情感）" },
+  { value: "female_story_zh", label: "叙事女声（治愈）" },
+  { value: "male_calm_zh", label: "沉稳男声（温厚）" },
+  { value: "female_neutral_zh", label: "标准女声" },
+  { value: "male_neutral_zh", label: "标准男声" },
+];
+
+function recommendComposeTemplate(text: string): ComposeTemplateId {
+  if (/(教程|步骤|知识|方法|技巧|干货|科普)/.test(text)) return "knowledge";
+  if (/(vlog|日常|生活|记录|一天|随拍|通勤)/i.test(text))
+    return "daily_vlog";
+  if (/(电影|叙事|氛围|故事|情绪|独白|治愈)/.test(text))
+    return "cinematic";
+  return "motivation";
+}
+
 export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const [episode, setEpisode] = useState<EpisodeDetail | null>(null);
   const [scriptInput, setScriptInput] = useState("");
   const [confirmedScript, setConfirmedScript] = useState("");
-  const [composeVoice, setComposeVoice] = useState("female_zh");
+  const [composeVoice, setComposeVoice] = useState("female_warm_zh");
+  const [composeVoiceOptions, setComposeVoiceOptions] = useState<
+    ComposeTtsVoiceOption[]
+  >(DEFAULT_COMPOSE_TTS_VOICE_OPTIONS);
+  const [composeNarrationMode, setComposeNarrationMode] = useState<
+    "tts" | "upload"
+  >("tts");
+  const [composeNarrationAssetId, setComposeNarrationAssetId] = useState("");
+  const [composeNarrationName, setComposeNarrationName] = useState("");
+  const [uploadingNarration, setUploadingNarration] = useState(false);
+  const [composePreviewMode, setComposePreviewMode] = useState<
+    "template" | "final"
+  >("final");
+  const [composeTimelineSceneIndex, setComposeTimelineSceneIndex] = useState(0);
+  const [composeTemplateId, setComposeTemplateId] =
+    useState<ComposeTemplateId>("motivation");
+  const [composeTransitionType, setComposeTransitionType] =
+    useState<ComposeTransitionType>("fade");
+  const [composeTransitionDurationSec, setComposeTransitionDurationSec] =
+    useState(0.36);
+  const [composePlaybackRate, setComposePlaybackRate] = useState(0.9);
+  const [composeIntroEnabled, setComposeIntroEnabled] = useState(true);
+  const [composeIntroDurationSec, setComposeIntroDurationSec] = useState(1.2);
+  const [composeOutroEnabled, setComposeOutroEnabled] = useState(true);
+  const [composeOutroDurationSec, setComposeOutroDurationSec] = useState(1.2);
+  const [composeSubtitleEnabled, setComposeSubtitleEnabled] = useState(true);
+  const [composeSubtitleStyle, setComposeSubtitleStyle] =
+    useState<ComposeSubtitleStyle>("headline");
+  const [composeSubtitleBottomOffset, setComposeSubtitleBottomOffset] =
+    useState(64);
+  const [composeBgmEnabled, setComposeBgmEnabled] = useState(true);
+  const [composeBgmPreset, setComposeBgmPreset] =
+    useState<ComposeBgmPreset>("uplift");
+  const [composeBgmVolume, setComposeBgmVolume] = useState(0.4);
+  const [composeTtsAvailable, setComposeTtsAvailable] = useState(true);
+  const [composeTemplateTouched, setComposeTemplateTouched] = useState(false);
   const [job, setJob] = useState<JobTask | null>(null);
   const [jobProgress, setJobProgress] = useState(0);
   const [jobPollCount, setJobPollCount] = useState(0);
@@ -244,6 +366,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     Record<string, string>
   >({});
   const [outputPreviewUrl, setOutputPreviewUrl] = useState("");
+  const [templatePreviewUrl, setTemplatePreviewUrl] = useState("");
   const [keyframeSceneCursor, setKeyframeSceneCursor] = useState(0);
   const [clipSceneCursor, setClipSceneCursor] = useState(0);
   const [scenePromptMap, setScenePromptMap] = useState<Record<string, string>>(
@@ -291,6 +414,36 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   );
 
   const currentStageId = useMemo(() => stageIdFromStep(step), [step]);
+  const composeRecommendedTemplate = useMemo(() => {
+    const scriptText =
+      confirmedScript ||
+      episode?.scripts[0]?.confirmedText ||
+      episode?.scripts[0]?.rewrittenText ||
+      "";
+    return recommendComposeTemplate(scriptText);
+  }, [confirmedScript, episode?.scripts]);
+  const selectedComposeTemplate = useMemo(
+    () =>
+      COMPOSE_TEMPLATE_OPTIONS.find((item) => item.id === composeTemplateId) ??
+      COMPOSE_TEMPLATE_OPTIONS[0],
+    [composeTemplateId],
+  );
+  const composeVoiceSelectOptions = useMemo(() => {
+    const options = [...composeVoiceOptions];
+    if (!options.some((item) => item.value === composeVoice)) {
+      options.unshift({
+        value: composeVoice,
+        label: `自定义音色（${composeVoice}）`,
+      });
+    }
+    return options;
+  }, [composeVoice, composeVoiceOptions]);
+  const composeVoiceLabel = useMemo(() => {
+    return (
+      composeVoiceSelectOptions.find((item) => item.value === composeVoice)
+        ?.label ?? composeVoice
+    );
+  }, [composeVoice, composeVoiceSelectOptions]);
   const scenePromptConfirmToastKey = `studio:scene-prompts-confirmed:${id}`;
 
   function isRunningStatus(status?: string) {
@@ -338,15 +491,166 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     return "status-pill";
   }
 
+  function formatDuration(seconds: number) {
+    const safe = Math.max(0, Math.round(seconds));
+    const minute = Math.floor(safe / 60);
+    const second = safe % 60;
+    return `${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}`;
+  }
+
+  function isPreviewComposition(item: EpisodeDetail["compositions"][number]) {
+    const transition = item.transitionConfig;
+    if (!transition || typeof transition !== "object") return false;
+    return transition.previewOnly === true;
+  }
+
+  function selectComposeTemplate(template: ComposeTemplateOption) {
+    setComposeTemplateId(template.id);
+    setComposeTransitionType(template.transitionType);
+    setComposeTransitionDurationSec(template.transitionDurationSec);
+    setComposeSubtitleStyle(template.subtitleStyle);
+    setComposeBgmPreset(template.bgmPreset);
+    setComposeBgmVolume(template.bgmVolume);
+    setComposeTemplateTouched(true);
+  }
+
+  async function uploadNarrationAudio(file: File) {
+    const token = getToken();
+    if (!token) {
+      setError("登录状态已失效，请重新登录");
+      router.replace("/login");
+      return;
+    }
+
+    setError("");
+    setUploadingNarration(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("mediaType", "AUDIO");
+      form.append("folder", "narration");
+
+      const response = await fetch(`${API_BASE_URL}/media/upload`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`${response.status} ${response.statusText}: ${text}`);
+      }
+      const uploaded = (await response.json()) as {
+        id: string;
+      };
+      if (!uploaded.id) {
+        throw new Error("上传成功但未返回可用音频资源ID");
+      }
+      setComposeNarrationAssetId(uploaded.id);
+      setComposeNarrationName(file.name);
+      setComposeNarrationMode("upload");
+    } catch (err) {
+      setError(resolveErrorMessage(err, "旁白音频上传失败"));
+    } finally {
+      setUploadingNarration(false);
+    }
+  }
+
+  function buildComposePayload(previewOnly: boolean) {
+    return {
+      narrationMode: composeNarrationMode,
+      narrationAssetId:
+        composeNarrationMode === "upload"
+          ? composeNarrationAssetId || undefined
+          : undefined,
+      voice: composeVoice,
+      previewOnly,
+      previewDurationSec: previewOnly ? 4 : undefined,
+      transitionConfig: {
+        templateId: composeTemplateId,
+        transitionType: composeTransitionType,
+        transitionDurationSec: composeTransitionDurationSec,
+        playbackRate: composePlaybackRate,
+        introEnabled: composeIntroEnabled,
+        introDurationSec: composeIntroDurationSec,
+        outroEnabled: composeOutroEnabled,
+        outroDurationSec: composeOutroDurationSec,
+        bgmEnabled: composeBgmEnabled,
+        bgmPreset: composeBgmPreset,
+        bgmVolume: composeBgmVolume,
+      },
+      subtitleConfig: {
+        enabled: composeSubtitleEnabled,
+        style: composeSubtitleStyle,
+        bottomOffset: composeSubtitleBottomOffset,
+      },
+    };
+  }
+
+  function ensureComposeNarrationReady() {
+    if (composeNarrationMode === "tts" && !composeTtsAvailable) {
+      setComposeNarrationMode("upload");
+      setError("当前环境未配置 TTS，请切换为“上传音频”并上传旁白后再重试");
+      return false;
+    }
+    if (composeNarrationMode === "upload" && !composeNarrationAssetId) {
+      setError("请先上传旁白音频后再生成成片");
+      return false;
+    }
+    return true;
+  }
+
   function resolveErrorMessage(err: unknown, fallback: string) {
     if (err instanceof Error) {
       if (err.message.startsWith("401")) {
         router.replace("/login");
         return "登录状态已失效，请重新登录";
       }
+      if (
+        err.message.includes("Missing env: DOUBAO_TTS_ENDPOINT") ||
+        err.message.includes("未配置 TTS")
+      ) {
+        setComposeNarrationMode("upload");
+        return "当前环境未配置 TTS，请切换为“上传音频”并上传旁白后再重试";
+      }
       return err.message;
     }
     return fallback;
+  }
+
+  async function loadComposeCapabilities() {
+    try {
+      const capability = await apiRequest<{
+        ttsAvailable?: boolean;
+        ttsProviders?: string[];
+        preferredTtsProvider?: string | null;
+        voiceOptions?: ComposeTtsVoiceOption[];
+      }>(
+        `/episodes/compose/capabilities`,
+      );
+      setComposeTtsAvailable(capability.ttsAvailable !== false);
+      if (Array.isArray(capability.voiceOptions) && capability.voiceOptions.length > 0) {
+        setComposeVoiceOptions(capability.voiceOptions);
+        const allowed = new Set(capability.voiceOptions.map((item) => item.value));
+        if (!allowed.has(composeVoice)) {
+          setComposeVoice(capability.voiceOptions[0].value);
+        }
+      } else {
+        setComposeVoiceOptions(DEFAULT_COMPOSE_TTS_VOICE_OPTIONS);
+      }
+      if (capability.ttsAvailable === false) {
+        if (composeNarrationMode === "tts") {
+          setComposeNarrationMode("upload");
+        }
+        setError((prev) =>
+          prev?.trim()
+            ? prev
+            : "当前环境未配置 TTS，请选择“上传音频”并上传旁白后生成成片。",
+        );
+      }
+    } catch {
+      setComposeTtsAvailable(true);
+      setComposeVoiceOptions(DEFAULT_COMPOSE_TTS_VOICE_OPTIONS);
+    }
   }
 
   async function loadEpisode() {
@@ -405,12 +709,41 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
 
   useEffect(() => {
     loadEpisode();
+    loadComposeCapabilities();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   useEffect(() => {
+    if (composeTemplateTouched) return;
+    const nextTemplate = COMPOSE_TEMPLATE_OPTIONS.find(
+      (item) => item.id === composeRecommendedTemplate,
+    );
+    if (!nextTemplate) return;
+    setComposeTemplateId(nextTemplate.id);
+    setComposeTransitionType(nextTemplate.transitionType);
+    setComposeTransitionDurationSec(nextTemplate.transitionDurationSec);
+    setComposeSubtitleStyle(nextTemplate.subtitleStyle);
+    setComposeBgmPreset(nextTemplate.bgmPreset);
+    setComposeBgmVolume(nextTemplate.bgmVolume);
+  }, [composeRecommendedTemplate, composeTemplateTouched]);
+
+  useEffect(() => {
     setSeriesCharactersFallback([]);
     setSelectedCharacterIds([]);
+    setComposeTemplateTouched(false);
+    setComposePreviewMode("final");
+    setComposeTimelineSceneIndex(0);
+    setComposeNarrationMode("tts");
+    setComposeVoice("female_warm_zh");
+    setComposeNarrationAssetId("");
+    setComposeNarrationName("");
+    setComposePlaybackRate(0.9);
+    setComposeIntroEnabled(true);
+    setComposeIntroDurationSec(1.2);
+    setComposeOutroEnabled(true);
+    setComposeOutroDurationSec(1.2);
+    setComposeSubtitleBottomOffset(64);
+    setTemplatePreviewUrl("");
   }, [id]);
 
   useEffect(() => {
@@ -547,8 +880,68 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   }, [episode, seriesCharactersFallback]);
 
   const latestOutputMediaId = episode?.compositions.find(
-    (item) => item.output?.id,
+    (item) => item.output?.id && !isPreviewComposition(item),
   )?.output?.id;
+  const latestTemplatePreviewMediaId = episode?.compositions.find(
+    (item) => item.output?.id && isPreviewComposition(item),
+  )?.output?.id;
+  const composeScenes = episode?.scenes ?? [];
+  const composePlaybackRateSafe = Math.max(0.72, Math.min(1.25, composePlaybackRate));
+  const resolveRenderSceneDurationSec = (sceneDurationSec?: number) => {
+    const sourceDuration =
+      sceneDurationSec && Number.isFinite(sceneDurationSec)
+        ? Math.max(2.5, sceneDurationSec)
+        : 4;
+    return Math.max(1.8, sourceDuration / composePlaybackRateSafe);
+  };
+  const activeComposeScene =
+    composeScenes[composeTimelineSceneIndex] ?? composeScenes[0] ?? null;
+  const activeComposeSceneDuration = resolveRenderSceneDurationSec(
+    activeComposeScene?.durationSec,
+  );
+  const composeTotalDurationSec = composeScenes.reduce((sum, scene) => {
+    const duration = resolveRenderSceneDurationSec(scene.durationSec);
+    return sum + duration;
+  }, 0);
+  const composeBoundaryDurationSec =
+    (composeIntroEnabled ? composeIntroDurationSec : 0) +
+    (composeOutroEnabled ? composeOutroDurationSec : 0);
+  const composeEstimatedDurationSec =
+    composeTotalDurationSec + composeBoundaryDurationSec;
+  const composeSceneRateVisuals = composeScenes.map((scene) => {
+    const sourceDurationSec =
+      scene.durationSec && Number.isFinite(scene.durationSec)
+        ? Math.max(2.5, scene.durationSec)
+        : 4;
+    const renderDurationSec = resolveRenderSceneDurationSec(scene.durationSec);
+    const deltaSec = renderDurationSec - sourceDurationSec;
+    const speedState =
+      composePlaybackRateSafe < 0.99
+        ? "slow"
+        : composePlaybackRateSafe > 1.01
+          ? "fast"
+          : "normal";
+    const speedLabel =
+      speedState === "slow"
+        ? "慢放"
+        : speedState === "fast"
+          ? "加速"
+          : "原速";
+    const meterPercent = Math.max(
+      0,
+      Math.min(100, ((composePlaybackRateSafe - 0.72) / (1.25 - 0.72)) * 100),
+    );
+    return {
+      sceneId: scene.id,
+      sceneIndex: scene.sceneIndex,
+      sourceDurationSec,
+      renderDurationSec,
+      deltaSec,
+      speedState,
+      speedLabel,
+      meterPercent,
+    };
+  });
 
   useEffect(() => {
     if (!latestOutputMediaId) {
@@ -569,6 +962,38 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
       canceled = true;
     };
   }, [latestOutputMediaId]);
+
+  useEffect(() => {
+    if (composeScenes.length === 0) {
+      setComposeTimelineSceneIndex(0);
+      return;
+    }
+    if (composeTimelineSceneIndex > composeScenes.length - 1) {
+      setComposeTimelineSceneIndex(composeScenes.length - 1);
+    }
+  }, [composeScenes.length, composeTimelineSceneIndex]);
+
+  useEffect(() => {
+    if (!latestTemplatePreviewMediaId) {
+      setTemplatePreviewUrl("");
+      return;
+    }
+    let canceled = false;
+    apiRequest<{ url: string }>(
+      `/media/${latestTemplatePreviewMediaId}/presigned-url`,
+    )
+      .then((res) => {
+        if (canceled) return;
+        setTemplatePreviewUrl(res.url);
+      })
+      .catch(() => {
+        if (canceled) return;
+        setTemplatePreviewUrl("");
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [latestTemplatePreviewMediaId]);
 
   function applyScenePromptResponse(payload: ScenePromptResponse) {
     const map = Object.fromEntries(
@@ -1016,6 +1441,12 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
       (media.bucket === "external" ? media.objectKey : "")
     );
   };
+  const activeComposeKeyframeUrl = activeComposeScene?.keyframes[0]?.media
+    ? getMediaUrl(activeComposeScene.keyframes[0].media)
+    : "";
+  const activeComposeClipUrl = activeComposeScene?.clips[0]?.media
+    ? getMediaUrl(activeComposeScene.clips[0].media)
+    : "";
 
   const getCharacterReferenceUrl = (character: SeriesCharacter) => {
     const media = character.imageAsset;
@@ -2356,59 +2787,52 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
             className={`card glass-card studio-stage ${runningStageId === "stage-compose" ? "studio-stage-running" : ""}`}
           >
             <h2 className="title section-title">第四步：视频剪辑</h2>
-            <div className="studio-stage-grid">
-              <div className="studio-edit-pane">
-                <div className="compose-grid">
-                  <input
-                    className="input"
-                    value={composeVoice}
-                    onChange={(e) => setComposeVoice(e.target.value)}
-                    placeholder="TTS音色（female_zh）"
-                  />
-                  <button
-                    className="btn btn-primary"
-                    disabled={isJobRunning}
-                    onClick={() =>
-                      trigger(`/episodes/${id}/compose`, {
-                        narrationMode: "tts",
-                        voice: composeVoice,
-                      })
-                    }
-                  >
-                    <span className="btn-content">
-                      <IconCompose size={15} />
-                      {runningStageId === "stage-compose" && isJobRunning
-                        ? "合成中..."
-                        : "合成视频"}
-                    </span>
-                  </button>
-                  <button
-                    className="btn btn-ghost"
-                    onClick={confirmCompose}
-                    disabled={isJobRunning}
-                  >
-                    <span className="btn-content">
-                      <IconStudio size={15} />
-                      确认成片
-                    </span>
-                  </button>
-                </div>
-                {latestOutputMediaId ? (
-                  <p className="mono" style={{ marginTop: 10 }}>
-                    成片输出：{latestOutputMediaId}
-                  </p>
-                ) : (
-                  <p className="muted" style={{ marginTop: 10 }}>
-                    尚未生成成片，请先执行合成。
-                  </p>
-                )}
-              </div>
-              <div className="studio-preview-pane">
-                <div className="card">
-                  <p className="mono muted" style={{ marginTop: 0 }}>
-                    FINAL PREVIEW
-                  </p>
-                  {outputPreviewUrl ? (
+            <div className="compose-editor-shell">
+              <div className="compose-editor-main">
+                <section className="card compose-preview-card">
+                  <div className="compose-preview-head">
+                    <p className="mono muted" style={{ margin: 0 }}>
+                      简版视频编辑器 · 预览窗
+                    </p>
+                    <div className="compose-preview-switch">
+                      <button
+                        type="button"
+                        className={`scene-index-btn ${
+                          composePreviewMode === "template" ? "active" : ""
+                        }`}
+                        onClick={() => setComposePreviewMode("template")}
+                      >
+                        模板小样
+                      </button>
+                      <button
+                        type="button"
+                        className={`scene-index-btn ${
+                          composePreviewMode === "final" ? "active" : ""
+                        }`}
+                        onClick={() => setComposePreviewMode("final")}
+                      >
+                        最终成片
+                      </button>
+                    </div>
+                  </div>
+                  {composePreviewMode === "template" ? (
+                    templatePreviewUrl ? (
+                      <div className="media-frame">
+                        <video
+                          src={templatePreviewUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                        />
+                      </div>
+                    ) : (
+                      <div className="preview-empty">
+                        <p className="muted">
+                          点击“生成模板小样（3-5秒）”后显示
+                        </p>
+                      </div>
+                    )
+                  ) : outputPreviewUrl ? (
                     <div className="media-frame">
                       <video
                         src={outputPreviewUrl}
@@ -2422,8 +2846,595 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                       <p className="muted">成片预览将在合成成功后显示</p>
                     </div>
                   )}
-                </div>
+                  <div className="compose-preview-meta">
+                    <span className="meta-pill">
+                      总分镜：{composeScenes.length}
+                    </span>
+                    <span className="meta-pill mono">
+                      预计时长：{formatDuration(composeEstimatedDurationSec)}
+                    </span>
+                    <span className="meta-pill mono">
+                      播放速率：{composePlaybackRateSafe.toFixed(2)}x
+                    </span>
+                    <span className="meta-pill">
+                      当前模板：{selectedComposeTemplate.title}
+                    </span>
+                  </div>
+                </section>
+
+                <aside className="card compose-inspector-card">
+                  <p className="mono muted" style={{ marginTop: 0 }}>
+                    参数面板
+                  </p>
+                  <div className="compose-template-grid">
+                    {COMPOSE_TEMPLATE_OPTIONS.map((template) => (
+                      <button
+                        type="button"
+                        key={template.id}
+                        className={`compose-template-card ${
+                          composeTemplateId === template.id ? "active" : ""
+                        }`}
+                        onClick={() => selectComposeTemplate(template)}
+                      >
+                        <p className="compose-template-title">{template.title}</p>
+                        <p className="muted" style={{ margin: 0 }}>
+                          {template.description}
+                        </p>
+                        {composeRecommendedTemplate === template.id ? (
+                          <span className="meta-pill">推荐</span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="compose-control-grid">
+                    <label className="compose-field">
+                      <span className="mono muted">视频过场</span>
+                      <select
+                        className="select"
+                        value={composeTransitionType}
+                        onChange={(event) => {
+                          setComposeTransitionType(
+                            event.target.value as ComposeTransitionType,
+                          );
+                          setComposeTemplateTouched(true);
+                        }}
+                      >
+                        <option value="fade">淡入淡出</option>
+                        <option value="smoothleft">横向滑动</option>
+                        <option value="circleopen">圆形展开</option>
+                        <option value="cut">硬切</option>
+                      </select>
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">过场时长（秒）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0.1}
+                        max={1.2}
+                        step={0.05}
+                        value={composeTransitionDurationSec}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          if (!Number.isFinite(value)) return;
+                          setComposeTransitionDurationSec(value);
+                          setComposeTemplateTouched(true);
+                        }}
+                      />
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">播放速率（x）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0.72}
+                        max={1.25}
+                        step={0.01}
+                        value={composePlaybackRate}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          if (!Number.isFinite(value)) return;
+                          const clamped = Math.max(0.72, Math.min(1.25, value));
+                          setComposePlaybackRate(clamped);
+                        }}
+                      />
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">片头时长（秒）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0.8}
+                        max={4}
+                        step={0.1}
+                        value={composeIntroDurationSec}
+                        disabled={!composeIntroEnabled}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          if (!Number.isFinite(value)) return;
+                          const clamped = Math.max(0.8, Math.min(4, value));
+                          setComposeIntroDurationSec(clamped);
+                        }}
+                      />
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">片尾时长（秒）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0.8}
+                        max={4}
+                        step={0.1}
+                        value={composeOutroDurationSec}
+                        disabled={!composeOutroEnabled}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          if (!Number.isFinite(value)) return;
+                          const clamped = Math.max(0.8, Math.min(4, value));
+                          setComposeOutroDurationSec(clamped);
+                        }}
+                      />
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">旁白来源</span>
+                      <select
+                        className="select"
+                        value={composeNarrationMode}
+                        onChange={(event) => {
+                          const nextMode = event.target.value as "tts" | "upload";
+                          if (nextMode === "tts" && !composeTtsAvailable) {
+                            setComposeNarrationMode("upload");
+                            setError(
+                              "当前环境未配置 TTS，请切换为“上传音频”并上传旁白后再重试",
+                            );
+                            return;
+                          }
+                          setComposeNarrationMode(nextMode);
+                        }}
+                      >
+                        <option value="tts" disabled={!composeTtsAvailable}>
+                          {composeTtsAvailable
+                            ? "AI语音（TTS）"
+                            : "AI语音（TTS 未配置）"}
+                        </option>
+                        <option value="upload">上传音频</option>
+                      </select>
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">TTS音色</span>
+                      <select
+                        className="select"
+                        value={composeVoice}
+                        onChange={(event) => setComposeVoice(event.target.value)}
+                        disabled={composeNarrationMode !== "tts"}
+                      >
+                        {composeVoiceSelectOptions.map((item) => (
+                          <option key={item.value} value={item.value}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {!composeTtsAvailable ? (
+                      <p className="muted" style={{ margin: 0 }}>
+                        当前环境未配置 TTS，请选择“上传音频”并上传旁白后生成成片。
+                      </p>
+                    ) : null}
+                    <label className="compose-field">
+                      <span className="mono muted">字幕样式</span>
+                      <select
+                        className="select"
+                        value={composeSubtitleStyle}
+                        onChange={(event) => {
+                          setComposeSubtitleStyle(
+                            event.target.value as ComposeSubtitleStyle,
+                          );
+                          setComposeTemplateTouched(true);
+                        }}
+                      >
+                        <option value="headline">高亮短句</option>
+                        <option value="cinematic">电影感</option>
+                        <option value="minimal">极简信息</option>
+                      </select>
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">字幕底部偏移（px）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={42}
+                        max={120}
+                        step={2}
+                        value={composeSubtitleBottomOffset}
+                        disabled={!composeSubtitleEnabled}
+                        onChange={(event) => {
+                          const raw = Number(event.target.value);
+                          if (!Number.isFinite(raw)) return;
+                          const clamped = Math.max(42, Math.min(120, raw));
+                          setComposeSubtitleBottomOffset(clamped);
+                        }}
+                      />
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">BGM风格</span>
+                      <select
+                        className="select"
+                        value={composeBgmPreset}
+                        onChange={(event) => {
+                          setComposeBgmPreset(
+                            event.target.value as ComposeBgmPreset,
+                          );
+                          setComposeTemplateTouched(true);
+                        }}
+                      >
+                        <option value="uplift">励志节奏</option>
+                        <option value="focus">专注表达</option>
+                        <option value="calm">柔和治愈</option>
+                      </select>
+                    </label>
+                    <label className="compose-field">
+                      <span className="mono muted">BGM音量（0-1）</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={composeBgmVolume}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          if (!Number.isFinite(value)) return;
+                          setComposeBgmVolume(value);
+                          setComposeTemplateTouched(true);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="compose-toggle-row">
+                    <label className="muted compose-toggle-item">
+                      <input
+                        type="checkbox"
+                        checked={composeIntroEnabled}
+                        onChange={(event) =>
+                          setComposeIntroEnabled(event.target.checked)
+                        }
+                      />
+                      启用片头
+                    </label>
+                    <label className="muted compose-toggle-item">
+                      <input
+                        type="checkbox"
+                        checked={composeOutroEnabled}
+                        onChange={(event) =>
+                          setComposeOutroEnabled(event.target.checked)
+                        }
+                      />
+                      启用片尾
+                    </label>
+                    <label className="muted compose-toggle-item">
+                      <input
+                        type="checkbox"
+                        checked={composeSubtitleEnabled}
+                        onChange={(event) =>
+                          setComposeSubtitleEnabled(event.target.checked)
+                        }
+                      />
+                      启用字幕
+                    </label>
+                    <label className="muted compose-toggle-item">
+                      <input
+                        type="checkbox"
+                        checked={composeBgmEnabled}
+                        onChange={(event) =>
+                          setComposeBgmEnabled(event.target.checked)
+                        }
+                      />
+                      启用背景音乐
+                    </label>
+                  </div>
+                  <p className="muted">
+                    字幕位置仅支持底部区域，避免遮挡画面主体。
+                  </p>
+                  <p className="muted">
+                    播放速率小于 1.00 会放慢画面节奏；大于 1.00 会加快节奏。
+                  </p>
+
+                  <div className="compose-upload-row">
+                    <label className="btn btn-ghost" style={{ minHeight: 42 }}>
+                      <span className="btn-content">
+                        {uploadingNarration ? "上传中..." : "上传旁白音频"}
+                      </span>
+                      <input
+                        type="file"
+                        accept="audio/*,.mp3,.wav,.m4a,.aac"
+                        style={{ display: "none" }}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          void uploadNarrationAudio(file);
+                          event.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                    <div className="mono muted" style={{ alignSelf: "center" }}>
+                      {composeNarrationAssetId
+                        ? `已选旁白：${composeNarrationName || composeNarrationAssetId}`
+                        : "未上传旁白音频"}
+                    </div>
+                  </div>
+
+                  <div className="compose-actions-row">
+                    <button
+                      className="btn btn-ghost"
+                      disabled={
+                        isJobRunning ||
+                        (composeNarrationMode === "tts" && !composeTtsAvailable) ||
+                        (composeNarrationMode === "upload" &&
+                          !composeNarrationAssetId)
+                      }
+                      onClick={() => {
+                        if (!ensureComposeNarrationReady()) return;
+                        setComposePreviewMode("template");
+                        trigger(`/episodes/${id}/compose`, buildComposePayload(true));
+                      }}
+                    >
+                      <span className="btn-content">
+                        <IconSearch size={15} />
+                        生成模板小样（3-5秒）
+                      </span>
+                    </button>
+                    <button
+                      className="btn btn-primary"
+                      disabled={
+                        isJobRunning ||
+                        (composeNarrationMode === "tts" && !composeTtsAvailable) ||
+                        (composeNarrationMode === "upload" &&
+                          !composeNarrationAssetId)
+                      }
+                      onClick={() => {
+                        if (!ensureComposeNarrationReady()) return;
+                        setComposePreviewMode("final");
+                        trigger(`/episodes/${id}/compose`, buildComposePayload(false));
+                      }}
+                    >
+                      <span className="btn-content">
+                        <IconCompose size={15} />
+                        {runningStageId === "stage-compose" && isJobRunning
+                          ? "合成中..."
+                          : `生成最终成片`}
+                      </span>
+                    </button>
+                    <button
+                      className="btn btn-ghost"
+                      onClick={confirmCompose}
+                      disabled={isJobRunning || !latestOutputMediaId}
+                    >
+                      <span className="btn-content">
+                        <IconStudio size={15} />
+                        最终确认系列视频
+                      </span>
+                    </button>
+                  </div>
+                  {latestOutputMediaId ? (
+                    <p className="mono" style={{ marginTop: 10 }}>
+                      成片输出：{latestOutputMediaId}
+                    </p>
+                  ) : (
+                    <p className="muted" style={{ marginTop: 10 }}>
+                      先生成最终成片，再执行“最终确认系列视频”。
+                    </p>
+                  )}
+                </aside>
               </div>
+
+              <section className="card compose-timeline-card">
+                <div className="compose-timeline-head">
+                  <p className="mono muted" style={{ margin: 0 }}>
+                    时间轴
+                  </p>
+                  <span className="meta-pill">
+                    分镜 {composeScenes.length} · {formatDuration(composeEstimatedDurationSec)}
+                  </span>
+                </div>
+
+                <div className="compose-track">
+                  <span className="compose-track-label">视频轨</span>
+                  <div className="compose-track-lane">
+                    {composeScenes.length > 0 ? (
+                      <>
+                        {composeIntroEnabled ? (
+                          <div className="compose-transition-chip">
+                            <span>片头片段</span>
+                            <strong>{composeIntroDurationSec.toFixed(1)}s</strong>
+                          </div>
+                        ) : null}
+                        {composeScenes.map((scene, index) => (
+                          <button
+                            type="button"
+                            key={scene.id}
+                            className={`compose-clip-chip ${
+                              index === composeTimelineSceneIndex ? "active" : ""
+                            }`}
+                            style={{
+                              flexGrow: Math.max(
+                                1,
+                                resolveRenderSceneDurationSec(scene.durationSec),
+                              ),
+                            }}
+                            onClick={() => setComposeTimelineSceneIndex(index)}
+                          >
+                            <strong>分镜{scene.sceneIndex}</strong>
+                            <span>
+                              {formatDuration(
+                                resolveRenderSceneDurationSec(scene.durationSec),
+                              )}
+                            </span>
+                          </button>
+                        ))}
+                        {composeOutroEnabled ? (
+                          <div className="compose-transition-chip">
+                            <span>片尾片段</span>
+                            <strong>{composeOutroDurationSec.toFixed(1)}s</strong>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <div className="muted">暂无分镜视频，请先完成第三步。</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="compose-track">
+                  <span className="compose-track-label">转场轨</span>
+                  <div className="compose-track-lane">
+                    {composeScenes.length > 1 ? (
+                      Array.from({ length: composeScenes.length - 1 }).map(
+                        (_, index) => (
+                          <div className="compose-transition-chip" key={index}>
+                            <span>
+                              分镜{composeScenes[index].sceneIndex} → 分镜
+                              {composeScenes[index + 1].sceneIndex}
+                            </span>
+                            <strong>
+                              {composeTransitionType} · {composeTransitionDurationSec}s
+                            </strong>
+                          </div>
+                        ),
+                      )
+                    ) : (
+                      <div className="muted">至少需要2个分镜才会出现转场。</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="compose-track">
+                  <span className="compose-track-label">调速轨</span>
+                  <div className="compose-track-lane">
+                    {composeSceneRateVisuals.length > 0 ? (
+                      composeSceneRateVisuals.map((item, index) => (
+                        <div
+                          className={`compose-speed-chip ${
+                            index === composeTimelineSceneIndex ? "active" : ""
+                          }`}
+                          key={item.sceneId}
+                          style={{
+                            flexGrow: Math.max(1, item.renderDurationSec),
+                          }}
+                        >
+                          <strong>分镜{item.sceneIndex}</strong>
+                          <span>
+                            原 {item.sourceDurationSec.toFixed(1)}s → 调速后{" "}
+                            {item.renderDurationSec.toFixed(1)}s
+                          </span>
+                          <div className="compose-speed-meter" aria-hidden="true">
+                            <span style={{ width: `${item.meterPercent.toFixed(1)}%` }} />
+                          </div>
+                          <div className="compose-speed-meta">
+                            <em
+                              className={`compose-speed-badge ${item.speedState}`}
+                            >
+                              {item.speedLabel}
+                            </em>
+                            <em className="compose-speed-badge value">
+                              {composePlaybackRateSafe.toFixed(2)}x
+                            </em>
+                            <em className="compose-speed-badge delta">
+                              {item.deltaSec >= 0 ? "+" : ""}
+                              {item.deltaSec.toFixed(1)}s
+                            </em>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="muted">暂无分镜可进行调速可视化。</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="compose-track">
+                  <span className="compose-track-label">音频轨</span>
+                  <div className="compose-track-lane">
+                    <div className="compose-audio-chip">
+                      <strong>BGM</strong>
+                      <span>
+                        {composeBgmEnabled
+                          ? `${composeBgmPreset} · 音量 ${composeBgmVolume.toFixed(2)}`
+                          : "已关闭"}
+                      </span>
+                    </div>
+                    <div className="compose-audio-chip">
+                      <strong>播放速率</strong>
+                      <span>{composePlaybackRateSafe.toFixed(2)}x</span>
+                    </div>
+                    <div className="compose-audio-chip">
+                      <strong>旁白</strong>
+                      <span>
+                        {composeNarrationMode === "tts"
+                          ? `TTS · ${composeVoiceLabel}`
+                          : composeNarrationAssetId
+                            ? `上传音频 · ${composeNarrationName || "已选择"}`
+                            : "未上传音频"}
+                      </span>
+                    </div>
+                    <div className="compose-audio-chip">
+                      <strong>字幕</strong>
+                      <span>
+                        {composeSubtitleEnabled
+                          ? `${composeSubtitleStyle} · 底部${composeSubtitleBottomOffset}px`
+                          : "已关闭"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {activeComposeScene ? (
+                  <div className="compose-scene-focus">
+                    <div>
+                      <p className="mono muted" style={{ margin: "0 0 6px" }}>
+                        当前焦点分镜
+                      </p>
+                      <strong>
+                        分镜 {activeComposeScene.sceneIndex} ·{" "}
+                        {formatDuration(activeComposeSceneDuration)}
+                      </strong>
+                      <p className="muted" style={{ marginTop: 4 }}>
+                        调速可视化：{composePlaybackRateSafe.toFixed(2)}x（原始约
+                        {(
+                          activeComposeScene?.durationSec && Number.isFinite(activeComposeScene.durationSec)
+                            ? Math.max(2.5, activeComposeScene.durationSec)
+                            : 4
+                        ).toFixed(1)}
+                        s → 调速后约 {activeComposeSceneDuration.toFixed(1)}s）
+                      </p>
+                      <p className="muted" style={{ marginTop: 6 }}>
+                        {activeComposeScene.scriptText}
+                      </p>
+                    </div>
+                    <div className="compose-scene-media-grid">
+                      {activeComposeKeyframeUrl ? (
+                        <div className="media-frame">
+                          <img
+                            src={activeComposeKeyframeUrl}
+                            alt={`分镜${activeComposeScene.sceneIndex}关键帧`}
+                          />
+                        </div>
+                      ) : null}
+                      {activeComposeClipUrl ? (
+                        <div className="media-frame">
+                          <video
+                            src={activeComposeClipUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </section>
             </div>
           </article>
         ) : null}

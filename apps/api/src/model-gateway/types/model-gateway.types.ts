@@ -53,6 +53,15 @@ export interface TtsInput {
   voice?: string;
 }
 
+export interface TtsResult {
+  provider: "doubao" | "elevenlabs" | "edge-tts";
+  audioUrl?: string;
+  audioBuffer?: Buffer;
+  mimeType?: string;
+  filename?: string;
+  raw?: unknown;
+}
+
 export interface GenerateSeriesFrameworkInput {
   keywords: string[];
   title?: string;
