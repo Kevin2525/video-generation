@@ -1,0 +1,231 @@
+import { AuditService } from '../audit/audit.service';
+import { MediaService } from '../media/media.service';
+import { ModelGatewayService } from '../model-gateway/model-gateway.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { AddSeriesCharacterDto } from './dto/add-series-character.dto';
+import { CreateSeriesDto } from './dto/create-series.dto';
+import { GenerateCharacterImageDto } from './dto/generate-character-image.dto';
+import { GenerateSeriesFrameworkDto } from './dto/generate-series-framework.dto';
+import { ListSeriesDto } from './dto/list-series.dto';
+export declare class SeriesService {
+    private readonly prisma;
+    private readonly auditService;
+    private readonly mediaService;
+    private readonly modelGatewayService;
+    private readonly logger;
+    constructor(prisma: PrismaService, auditService: AuditService, mediaService: MediaService, modelGatewayService: ModelGatewayService);
+    create(userId: string, dto: CreateSeriesDto): Promise<{
+        coverPreviewUrl: string | null;
+        characters: {
+            imagePreviewUrl: string | null;
+            id: string;
+            name: string;
+            profileText: string;
+            imageAssetId: string | null;
+            referenceImageUrl: string | null;
+            prompt: string | null;
+            isConfirmed: boolean;
+            sortOrder: number;
+        }[];
+        coverAsset: {
+            id: string;
+            createdAt: Date;
+            provider: string | null;
+            bucket: string;
+            objectKey: string;
+            mediaType: import(".prisma/client").$Enums.MediaType;
+            mimeType: string;
+            sizeBytes: number | null;
+            durationMs: number | null;
+            width: number | null;
+            height: number | null;
+            checksum: string | null;
+        } | null;
+        referenceAssets: ({
+            media: {
+                id: string;
+                createdAt: Date;
+                provider: string | null;
+                bucket: string;
+                objectKey: string;
+                mediaType: import(".prisma/client").$Enums.MediaType;
+                mimeType: string;
+                sizeBytes: number | null;
+                durationMs: number | null;
+                width: number | null;
+                height: number | null;
+                checksum: string | null;
+            };
+        } & {
+            id: string;
+            createdAt: Date;
+            seriesId: string;
+            mediaAssetId: string;
+            referenceType: string;
+        })[];
+        id: string;
+        createdAt: Date;
+        updatedAt: Date;
+        createdBy: string;
+        title: string;
+        description: string | null;
+        style: string;
+        characterProfile: string;
+        videoCount: number;
+        coverAssetId: string | null;
+    }>;
+    generateCharacterImage(userId: string, dto: GenerateCharacterImageDto): Promise<{
+        assetId: string;
+        imageUrl: string;
+        prompt: string;
+        provider: string;
+    }>;
+    generateFramework(userId: string, dto: GenerateSeriesFrameworkDto): Promise<import("../model-gateway/types/model-gateway.types").GenerateSeriesFrameworkResult>;
+    addCharacter(seriesId: string, userId: string, dto: AddSeriesCharacterDto): Promise<{
+        imagePreviewUrl: string | null;
+        prompt: string | null;
+        id: string;
+        createdAt: Date;
+        updatedAt: Date;
+        name: string;
+        seriesId: string;
+        isConfirmed: boolean;
+        sortOrder: number;
+        profileText: string;
+        referenceImageUrl: string | null;
+        imageAssetId: string | null;
+    }>;
+    list(query: ListSeriesDto): Promise<{
+        coverAssetId: string | null;
+        coverPreviewUrl: string | null;
+        characterCount: number;
+        characters: {
+            imagePreviewUrl: string | null;
+            id: string;
+            name: string;
+            profileText: string;
+            imageAssetId: string | null;
+            referenceImageUrl: string | null;
+            prompt: string | null;
+            isConfirmed: boolean;
+            sortOrder: number;
+        }[];
+        _count: {
+            characters: number;
+        };
+        coverAsset: {
+            id: string;
+            createdAt: Date;
+            provider: string | null;
+            bucket: string;
+            objectKey: string;
+            mediaType: import(".prisma/client").$Enums.MediaType;
+            mimeType: string;
+            sizeBytes: number | null;
+            durationMs: number | null;
+            width: number | null;
+            height: number | null;
+            checksum: string | null;
+        } | null;
+        id: string;
+        createdAt: Date;
+        updatedAt: Date;
+        createdBy: string;
+        title: string;
+        description: string | null;
+        style: string;
+        characterProfile: string;
+        videoCount: number;
+    }[]>;
+    getById(seriesId: string): Promise<{
+        coverAssetId: string | null;
+        coverPreviewUrl: string | null;
+        characters: {
+            imagePreviewUrl: string | null;
+            id: string;
+            name: string;
+            profileText: string;
+            imageAssetId: string | null;
+            referenceImageUrl: string | null;
+            prompt: string | null;
+            isConfirmed: boolean;
+            sortOrder: number;
+        }[];
+        coverAsset: {
+            id: string;
+            createdAt: Date;
+            provider: string | null;
+            bucket: string;
+            objectKey: string;
+            mediaType: import(".prisma/client").$Enums.MediaType;
+            mimeType: string;
+            sizeBytes: number | null;
+            durationMs: number | null;
+            width: number | null;
+            height: number | null;
+            checksum: string | null;
+        } | null;
+        referenceAssets: ({
+            media: {
+                id: string;
+                createdAt: Date;
+                provider: string | null;
+                bucket: string;
+                objectKey: string;
+                mediaType: import(".prisma/client").$Enums.MediaType;
+                mimeType: string;
+                sizeBytes: number | null;
+                durationMs: number | null;
+                width: number | null;
+                height: number | null;
+                checksum: string | null;
+            };
+        } & {
+            id: string;
+            createdAt: Date;
+            seriesId: string;
+            mediaAssetId: string;
+            referenceType: string;
+        })[];
+        episodes: {
+            id: string;
+            status: import(".prisma/client").$Enums.EpisodeStatus;
+            createdAt: Date;
+            updatedAt: Date;
+            createdBy: string;
+            seriesId: string;
+            title: string;
+        }[];
+        id: string;
+        createdAt: Date;
+        updatedAt: Date;
+        createdBy: string;
+        title: string;
+        description: string | null;
+        style: string;
+        characterProfile: string;
+        videoCount: number;
+    }>;
+    copy(seriesId: string, userId: string): Promise<{
+        id: string;
+        createdAt: Date;
+        updatedAt: Date;
+        createdBy: string;
+        title: string;
+        description: string | null;
+        style: string;
+        characterProfile: string;
+        videoCount: number;
+        coverAssetId: string | null;
+    }>;
+    private generateSeriesCoverAssetId;
+    private resolveCoverPreviewUrl;
+    private ensureSeriesCoverAssetId;
+    private normalizeCharacters;
+    private normalizeKeywords;
+    private resolveReferenceImageUrl;
+    private buildCharacterProfile;
+    private buildCharacterPrompt;
+    private resolveCharacterAssets;
+    private attachCharacterPreviewUrls;
+}

@@ -62,6 +62,20 @@ export default function SeriesPage() {
       </Link>
 
       <section className="card" style={{ marginTop: 8 }}>
+        <div className="header-row" style={{ marginBottom: 10 }}>
+          <div>
+            <h1 className="title hero-title" style={{ marginBottom: 4 }}>
+              系列合集
+            </h1>
+            <p className="muted" style={{ margin: 0 }}>
+              在同一视觉体系下管理角色、风格与系列视频，支持快速检索与继续创作。
+            </p>
+          </div>
+          <div className="meta-row">
+            <span className="meta-pill mono">TOTAL {rows.length}</span>
+            <span className="meta-pill">支持关键词搜索</span>
+          </div>
+        </div>
         <div className="toolbar-grid">
           <input
             className="input"
@@ -121,26 +135,6 @@ export default function SeriesPage() {
                 className="card glass-card series-card"
                 aria-label={`进入系列 ${item.title}`}
               >
-                <div className="series-cover-frame">
-                  {item.coverPreviewUrl ? (
-                    <img
-                      className="series-cover-image"
-                      src={item.coverPreviewUrl}
-                      alt={`${item.title} 封面`}
-                      loading="lazy"
-                      decoding="async"
-                      width={1280}
-                      height={720}
-                    />
-                  ) : (
-                    <div className="series-cover-fallback">
-                      <p className="mono" style={{ margin: 0 }}>
-                        STYLE · ROLE PREVIEW
-                      </p>
-                      <p style={{ margin: '6px 0 0' }}>{item.style.slice(0, 24)}</p>
-                    </div>
-                  )}
-                </div>
                 {item.characters?.length ? (
                   <div className="series-role-mosaic">
                     {item.characters.slice(0, 4).map((role, roleIdx) => (

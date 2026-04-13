@@ -78,6 +78,7 @@ type ComposeRenderConfig = {
   bgmEnabled: boolean;
   bgmPreset: ComposeBgmPreset;
   bgmVolume: number;
+  bgmAssetId?: string;
 };
 
 const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate> =
@@ -89,7 +90,7 @@ const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate
       transitionDurationSec: 0.36,
       subtitleStyle: "headline",
       bgmPreset: "uplift",
-      bgmVolume: 0.4,
+      bgmVolume: 0.82,
     },
     knowledge: {
       id: "knowledge",
@@ -98,7 +99,7 @@ const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate
       transitionDurationSec: 0.28,
       subtitleStyle: "minimal",
       bgmPreset: "focus",
-      bgmVolume: 0.34,
+      bgmVolume: 0.78,
     },
     daily_vlog: {
       id: "daily_vlog",
@@ -107,7 +108,7 @@ const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate
       transitionDurationSec: 0.26,
       subtitleStyle: "cinematic",
       bgmPreset: "calm",
-      bgmVolume: 0.36,
+      bgmVolume: 0.8,
     },
     cinematic: {
       id: "cinematic",
@@ -116,7 +117,7 @@ const HOT_SHORT_VIDEO_TEMPLATES: Record<ComposeTemplateId, ComposeRenderTemplate
       transitionDurationSec: 0.45,
       subtitleStyle: "cinematic",
       bgmPreset: "calm",
-      bgmVolume: 0.3,
+      bgmVolume: 0.76,
     },
   };
 
@@ -709,13 +710,27 @@ export class JobTaskProcessor extends WorkerHost {
     // Final output should always include BGM to keep short-video delivery rich and complete.
     if (!previewOnly) {
       composeConfig.bgmEnabled = true;
-      composeConfig.bgmVolume = Math.max(0.24, composeConfig.bgmVolume);
+      composeConfig.bgmVolume = Math.max(0.72, composeConfig.bgmVolume);
       composeConfig.subtitleEnabled = true;
       composeConfig.subtitleBottomOffset = this.clampNumber(
         composeConfig.subtitleBottomOffset,
         42,
         88,
       );
+    }
+    let uploadedBgmUrl: string | undefined;
+    if (composeConfig.bgmEnabled && composeConfig.bgmAssetId) {
+      try {
+        const signed = await this.mediaService.getPresignedReadUrl(
+          composeConfig.bgmAssetId,
+        );
+        uploadedBgmUrl = signed.url;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new BadRequestException(
+          `上传背景音乐不可用，请重新上传后重试：${reason}`,
+        );
+      }
     }
 
     let narrationUrl: string | undefined;
@@ -832,6 +847,7 @@ export class JobTaskProcessor extends WorkerHost {
       sceneInputs,
       composeConfig,
       narrationUrl,
+      uploadedBgmUrl,
     );
     try {
       const outputAsset = await this.mediaService.uploadFileFromPath(
@@ -1329,6 +1345,7 @@ export class JobTaskProcessor extends WorkerHost {
     sceneInputs: ComposeSceneInput[],
     config: ComposeRenderConfig,
     narrationUrl?: string,
+    uploadedBgmUrl?: string,
   ): Promise<{ outputPath: string; workDir: string }> {
     const workDir = await fs.mkdtemp(join(tmpdir(), "video-job-compose-"));
     const renderConfig = config;
@@ -1500,12 +1517,21 @@ export class JobTaskProcessor extends WorkerHost {
     let bgmPath: string | undefined;
     if (renderConfig.bgmEnabled && finalDurationSec > 0.01) {
       bgmPath = join(workDir, "bgm.m4a");
-      await this.generateBgmTrack(
-        bgmPath,
-        finalDurationSec,
-        renderConfig.bgmPreset,
-        renderConfig.bgmVolume,
-      );
+      if (uploadedBgmUrl) {
+        await this.prepareUploadedBgmTrack(
+          uploadedBgmUrl,
+          bgmPath,
+          finalDurationSec,
+          renderConfig.bgmVolume,
+        );
+      } else {
+        await this.generateBgmTrack(
+          bgmPath,
+          finalDurationSec,
+          renderConfig.bgmPreset,
+          renderConfig.bgmVolume,
+        );
+      }
     }
 
     const mixedAudioPath = join(workDir, "mix-audio.m4a");
@@ -1589,8 +1615,9 @@ export class JobTaskProcessor extends WorkerHost {
     const bgmVolume = this.clampNumber(
       this.toNumber(transitionObject.bgmVolume) ?? template.bgmVolume,
       0,
-      1,
+      1.6,
     );
+    const bgmAssetId = this.toString(transitionObject.bgmAssetId);
 
     return {
       template,
@@ -1609,6 +1636,7 @@ export class JobTaskProcessor extends WorkerHost {
       bgmEnabled,
       bgmPreset,
       bgmVolume,
+      bgmAssetId,
     };
   }
 
@@ -2273,7 +2301,37 @@ export class JobTaskProcessor extends WorkerHost {
       "-t",
       String(Math.max(0.5, durationSec)),
       "-af",
-      `volume=${this.clampNumber(volume, 0, 1).toFixed(3)}`,
+      `volume=${this.clampNumber(volume, 0, 1.6).toFixed(3)}`,
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      outputPath,
+    ]);
+  }
+
+  private async prepareUploadedBgmTrack(
+    sourceUrl: string,
+    outputPath: string,
+    durationSec: number,
+    volume: number,
+  ) {
+    const sourcePath = `${outputPath}.source`;
+    await this.downloadBinary(sourceUrl, sourcePath, 20000);
+    await this.exec(this.ffmpegBin, [
+      "-y",
+      "-stream_loop",
+      "-1",
+      "-i",
+      sourcePath,
+      "-t",
+      String(Math.max(0.5, durationSec)),
+      "-af",
+      `aresample=44100,volume=${this.clampNumber(volume, 0, 1.6).toFixed(3)}`,
+      "-ac",
+      "2",
+      "-ar",
+      "44100",
       "-c:a",
       "aac",
       "-b:a",
@@ -2326,7 +2384,7 @@ export class JobTaskProcessor extends WorkerHost {
         "-i",
         bgmPath,
         "-filter_complex",
-        `[0:a]${narrationFilter},alimiter=limit=0.97,asplit=2[a0mix][a0duck];[1:a]volume=1.28,afade=t=in:ss=0:d=0.35,afade=t=out:st=${bgmFadeOutStart}:d=0.45,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[a1];[a1][a0duck]sidechaincompress=threshold=0.04:ratio=7:attack=16:release=220:makeup=1.25:mix=1[bgmduck];[a0mix][bgmduck]amix=inputs=2:duration=longest:dropout_transition=2,alimiter=limit=0.95,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[aout]`,
+        `[0:a]${narrationFilter},alimiter=limit=0.97,asplit=2[a0mix][a0duck];[1:a]volume=1.35,afade=t=in:ss=0:d=0.35,afade=t=out:st=${bgmFadeOutStart}:d=0.45,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[a1];[a1][a0duck]sidechaincompress=threshold=0.08:ratio=2.2:attack=12:release=140:makeup=1.08:mix=0.45[bgmduck];[a0mix][bgmduck]amix=inputs=2:weights='1 1.15':duration=longest:dropout_transition=2,alimiter=limit=0.95,atrim=0:${safeDuration.toFixed(3)},asetpts=PTS-STARTPTS[aout]`,
         "-map",
         "[aout]",
         "-ac",

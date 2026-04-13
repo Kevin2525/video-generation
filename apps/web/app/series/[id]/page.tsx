@@ -18,7 +18,7 @@ interface SeriesDetail {
     profileText: string;
     imagePreviewUrl?: string | null;
   }[];
-  episodes: { id: string; title: string; status: string; createdAt: string }[];
+  episodes: { id: string; title: string; status: string; createdAt: string; coverPreviewUrl?: string | null }[];
 }
 
 type CharacterDraft = {
@@ -278,25 +278,6 @@ export default function SeriesDetailPage() {
 
           {series ? (
             <div className="series-header-preview">
-              <div className="series-cover-frame series-cover-frame-compact series-cover-frame-topbar">
-                {series.coverPreviewUrl ? (
-                  <img
-                    className="series-cover-image"
-                    src={series.coverPreviewUrl}
-                    alt={`${series.title} 封面`}
-                    loading="lazy"
-                    decoding="async"
-                    width={1280}
-                    height={720}
-                  />
-                ) : (
-                  <div className="series-cover-fallback">
-                    <p className="mono" style={{ margin: 0 }}>
-                      SERIES PREVIEW
-                    </p>
-                  </div>
-                )}
-              </div>
               <div className="series-summary-panel series-summary-panel-topbar">
                 <p className="series-summary-item">
                   <strong>视频风格：</strong>
@@ -498,6 +479,22 @@ export default function SeriesDetailPage() {
                     href={`/episodes/${ep.id}/studio/script`}
                     key={ep.id}
                   >
+                    <div className="series-episode-cover">
+                      {ep.coverPreviewUrl ? (
+                        <img
+                          src={ep.coverPreviewUrl}
+                          alt={`${ep.title} 封面`}
+                          loading="lazy"
+                          decoding="async"
+                          width={1080}
+                          height={1920}
+                        />
+                      ) : (
+                        <div className="series-episode-cover-empty">
+                          <span className="mono">暂无封面</span>
+                        </div>
+                      )}
+                    </div>
                     <h3 style={{ marginTop: 0 }}>{ep.title}</h3>
                     <div className="meta-row">
                       <span className={statusClass(ep.status)}>状态：{ep.status}</span>

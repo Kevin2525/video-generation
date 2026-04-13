@@ -325,6 +325,19 @@ export class SeriesService {
         },
         episodes: {
           orderBy: { createdAt: 'desc' },
+          include: {
+            scenes: {
+              orderBy: { sceneIndex: 'asc' },
+              select: {
+                keyframes: {
+                  where: { isConfirmed: true },
+                  orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+                  select: { mediaAssetId: true },
+                  take: 1,
+                },
+              },
+            },
+          },
         },
       },
     });
@@ -332,11 +345,27 @@ export class SeriesService {
       throw new NotFoundException('Series not found');
     }
     const coverAssetId = await this.ensureSeriesCoverAssetId(series);
+    const episodes = await Promise.all(
+      series.episodes.map(async (episode) => {
+        const keyframeAssetId =
+          episode.scenes.find((scene) => scene.keyframes[0]?.mediaAssetId)?.keyframes[0]?.mediaAssetId ?? null;
+        return {
+          id: episode.id,
+          title: episode.title,
+          status: episode.status,
+          createdAt: episode.createdAt,
+          updatedAt: episode.updatedAt,
+          coverAssetId: keyframeAssetId,
+          coverPreviewUrl: await this.resolveCoverPreviewUrl(keyframeAssetId),
+        };
+      }),
+    );
     return {
       ...series,
       coverAssetId,
       coverPreviewUrl: await this.resolveCoverPreviewUrl(coverAssetId),
       characters: await this.attachCharacterPreviewUrls(series.characters),
+      episodes,
     };
   }
 

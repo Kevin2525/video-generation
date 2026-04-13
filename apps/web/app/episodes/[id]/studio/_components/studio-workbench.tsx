@@ -353,6 +353,9 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
   const [composeBgmPreset, setComposeBgmPreset] =
     useState<ComposeBgmPreset>("uplift");
   const [composeBgmVolume, setComposeBgmVolume] = useState(0.4);
+  const [composeBgmAssetId, setComposeBgmAssetId] = useState("");
+  const [composeBgmName, setComposeBgmName] = useState("");
+  const [uploadingBgm, setUploadingBgm] = useState(false);
   const [composeTtsAvailable, setComposeTtsAvailable] = useState(true);
   const [composeTemplateTouched, setComposeTemplateTouched] = useState(false);
   const [job, setJob] = useState<JobTask | null>(null);
@@ -555,6 +558,47 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     }
   }
 
+  async function uploadBgmAudio(file: File) {
+    const token = getToken();
+    if (!token) {
+      setError("登录状态已失效，请重新登录");
+      router.replace("/login");
+      return;
+    }
+
+    setError("");
+    setUploadingBgm(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("mediaType", "AUDIO");
+      form.append("folder", "bgm");
+
+      const response = await fetch(`${API_BASE_URL}/media/upload`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`${response.status} ${response.statusText}: ${text}`);
+      }
+      const uploaded = (await response.json()) as {
+        id: string;
+      };
+      if (!uploaded.id) {
+        throw new Error("上传成功但未返回可用音频资源ID");
+      }
+      setComposeBgmAssetId(uploaded.id);
+      setComposeBgmName(file.name);
+      setComposeBgmEnabled(true);
+    } catch (err) {
+      setError(resolveErrorMessage(err, "背景音乐上传失败"));
+    } finally {
+      setUploadingBgm(false);
+    }
+  }
+
   function buildComposePayload(previewOnly: boolean) {
     return {
       narrationMode: composeNarrationMode,
@@ -577,6 +621,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
         bgmEnabled: composeBgmEnabled,
         bgmPreset: composeBgmPreset,
         bgmVolume: composeBgmVolume,
+        bgmAssetId: composeBgmAssetId || undefined,
       },
       subtitleConfig: {
         enabled: composeSubtitleEnabled,
@@ -743,6 +788,8 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
     setComposeOutroEnabled(true);
     setComposeOutroDurationSec(1.2);
     setComposeSubtitleBottomOffset(64);
+    setComposeBgmAssetId("");
+    setComposeBgmName("");
     setTemplatePreviewUrl("");
   }, [id]);
 
@@ -2817,7 +2864,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                   </div>
                   {composePreviewMode === "template" ? (
                     templatePreviewUrl ? (
-                      <div className="media-frame">
+                      <div className="media-frame compose-preview-frame">
                         <video
                           src={templatePreviewUrl}
                           controls
@@ -2826,14 +2873,14 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                         />
                       </div>
                     ) : (
-                      <div className="preview-empty">
+                      <div className="preview-empty compose-preview-empty">
                         <p className="muted">
                           点击“生成模板小样（3-5秒）”后显示
                         </p>
                       </div>
                     )
                   ) : outputPreviewUrl ? (
-                    <div className="media-frame">
+                    <div className="media-frame compose-preview-frame">
                       <video
                         src={outputPreviewUrl}
                         controls
@@ -2842,7 +2889,7 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                       />
                     </div>
                   ) : (
-                    <div className="preview-empty">
+                    <div className="preview-empty compose-preview-empty">
                       <p className="muted">成片预览将在合成成功后显示</p>
                     </div>
                   )}
@@ -3074,12 +3121,12 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                       </select>
                     </label>
                     <label className="compose-field">
-                      <span className="mono muted">BGM音量（0-1）</span>
+                      <span className="mono muted">BGM音量（0-1.6）</span>
                       <input
                         className="input"
                         type="number"
                         min={0}
-                        max={1}
+                        max={1.6}
                         step={0.01}
                         value={composeBgmVolume}
                         onChange={(event) => {
@@ -3162,6 +3209,43 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                       {composeNarrationAssetId
                         ? `已选旁白：${composeNarrationName || composeNarrationAssetId}`
                         : "未上传旁白音频"}
+                    </div>
+                  </div>
+                  <div className="compose-upload-row">
+                    <label className="btn btn-ghost" style={{ minHeight: 42 }}>
+                      <span className="btn-content">
+                        {uploadingBgm ? "上传中..." : "上传背景音乐"}
+                      </span>
+                      <input
+                        type="file"
+                        accept="audio/*,.mp3,.wav,.m4a,.aac"
+                        style={{ display: "none" }}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          void uploadBgmAudio(file);
+                          event.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                    <div className="meta-row" style={{ alignSelf: "center" }}>
+                      <div className="mono muted">
+                        {composeBgmAssetId
+                          ? `已选BGM：${composeBgmName || composeBgmAssetId}`
+                          : "未上传背景音乐（默认使用系统BGM）"}
+                      </div>
+                      {composeBgmAssetId ? (
+                        <button
+                          className="btn btn-ghost"
+                          type="button"
+                          onClick={() => {
+                            setComposeBgmAssetId("");
+                            setComposeBgmName("");
+                          }}
+                        >
+                          改用系统BGM
+                        </button>
+                      ) : null}
                     </div>
                   </div>
 
@@ -3360,7 +3444,9 @@ export function EpisodeStudioWorkbench({ step }: EpisodeStudioWorkbenchProps) {
                       <strong>BGM</strong>
                       <span>
                         {composeBgmEnabled
-                          ? `${composeBgmPreset} · 音量 ${composeBgmVolume.toFixed(2)}`
+                          ? composeBgmAssetId
+                            ? `上传BGM · 音量 ${composeBgmVolume.toFixed(2)}`
+                            : `${composeBgmPreset} · 音量 ${composeBgmVolume.toFixed(2)}`
                           : "已关闭"}
                       </span>
                     </div>

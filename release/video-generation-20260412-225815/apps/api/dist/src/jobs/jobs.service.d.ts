@@ -1,0 +1,74 @@
+import { Prisma } from '@prisma/client';
+import { Queue } from 'bullmq';
+import { PrismaService } from '../prisma/prisma.service';
+import { CreateJobDto } from './dto/create-job.dto';
+export declare class JobsService {
+    private readonly prisma;
+    private readonly queue;
+    constructor(prisma: PrismaService, queue: Queue);
+    createAndEnqueue(dto: CreateJobDto): Promise<{
+        provider: string;
+        type: import(".prisma/client").$Enums.JobType;
+        id: string;
+        status: import(".prisma/client").$Enums.JobStatus;
+        result: Prisma.JsonValue | null;
+        payload: Prisma.JsonValue;
+        errorMessage: string | null;
+        providerError: Prisma.JsonValue | null;
+        retryCount: number;
+        maxRetries: number;
+        nextRunAt: Date | null;
+        startedAt: Date | null;
+        finishedAt: Date | null;
+        episodeId: string | null;
+        sceneId: string | null;
+        compositionId: string | null;
+        createdBy: string;
+        createdAt: Date;
+    }>;
+    get(taskId: string): Promise<{
+        provider: string;
+        type: import(".prisma/client").$Enums.JobType;
+        id: string;
+        status: import(".prisma/client").$Enums.JobStatus;
+        result: Prisma.JsonValue | null;
+        payload: Prisma.JsonValue;
+        errorMessage: string | null;
+        providerError: Prisma.JsonValue | null;
+        retryCount: number;
+        maxRetries: number;
+        nextRunAt: Date | null;
+        startedAt: Date | null;
+        finishedAt: Date | null;
+        episodeId: string | null;
+        sceneId: string | null;
+        compositionId: string | null;
+        createdBy: string;
+        createdAt: Date;
+    }>;
+    retry(taskId: string): Promise<{
+        provider: string;
+        type: import(".prisma/client").$Enums.JobType;
+        id: string;
+        status: import(".prisma/client").$Enums.JobStatus;
+        result: Prisma.JsonValue | null;
+        payload: Prisma.JsonValue;
+        errorMessage: string | null;
+        providerError: Prisma.JsonValue | null;
+        retryCount: number;
+        maxRetries: number;
+        nextRunAt: Date | null;
+        startedAt: Date | null;
+        finishedAt: Date | null;
+        episodeId: string | null;
+        sceneId: string | null;
+        compositionId: string | null;
+        createdBy: string;
+        createdAt: Date;
+    }>;
+    cancelActiveKeyframeTasksByEpisode(episodeId: string, reason: string): Promise<{
+        total: number;
+        pending: number;
+        running: number;
+    }>;
+}

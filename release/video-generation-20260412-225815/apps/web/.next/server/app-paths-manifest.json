@@ -1,0 +1,13 @@
+{
+  "/_not-found/page": "app/_not-found/page.js",
+  "/episodes/[id]/studio/clips/page": "app/episodes/[id]/studio/clips/page.js",
+  "/episodes/[id]/studio/keyframes/page": "app/episodes/[id]/studio/keyframes/page.js",
+  "/episodes/[id]/studio/compose/page": "app/episodes/[id]/studio/compose/page.js",
+  "/episodes/[id]/studio/script/page": "app/episodes/[id]/studio/script/page.js",
+  "/episodes/[id]/studio/page": "app/episodes/[id]/studio/page.js",
+  "/login/page": "app/login/page.js",
+  "/series/[id]/page": "app/series/[id]/page.js",
+  "/page": "app/page.js",
+  "/series/page": "app/series/page.js",
+  "/series/new/page": "app/series/new/page.js"
+}

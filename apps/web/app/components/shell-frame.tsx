@@ -31,6 +31,9 @@ export function ShellFrame({ children }: { children: ReactNode }) {
           <span className="brand-mark" aria-hidden="true" />
           <span>
             <strong>Video Gen Studio</strong>
+            <span className="muted" style={{ display: 'block', fontSize: 11, lineHeight: 1.2 }}>
+              AI Video Workspace
+            </span>
           </span>
         </Link>
       ) : (
@@ -39,6 +42,9 @@ export function ShellFrame({ children }: { children: ReactNode }) {
             <span className="brand-mark" aria-hidden="true" />
             <span>
               <strong>Video Gen Studio</strong>
+              <span className="muted" style={{ display: 'block', fontSize: 11, lineHeight: 1.2 }}>
+                AI Video Workspace
+              </span>
             </span>
           </Link>
 
@@ -76,11 +82,12 @@ export function ShellFrame({ children }: { children: ReactNode }) {
                 </span>
               </span>
               <span className="meta-pill mono">MODEL: VIDEO-PIPELINE-v1</span>
+              <span className="meta-pill">实时保存 · 任务可追踪</span>
             </div>
 
             <div className="hud-chip" aria-label="系统状态在线">
               <span className="dot" />
-              ONLINE
+              SYSTEM ONLINE
             </div>
           </div>
         </footer>

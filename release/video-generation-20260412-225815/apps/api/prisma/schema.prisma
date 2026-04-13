@@ -1,0 +1,309 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum EpisodeStatus {
+  DRAFT
+  SCRIPTED
+  FRAMED
+  CLIPPED
+  COMPOSED
+  PUBLISHED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELED
+}
+
+enum JobType {
+  SCRIPT_GENERATION
+  KEYFRAME_GENERATION
+  CLIP_GENERATION
+  COMPOSITION
+  ASR
+  TTS
+}
+
+enum MediaType {
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  SUBTITLE
+}
+
+model User {
+  id           String        @id @default(cuid())
+  email        String        @unique
+  passwordHash String        @map("password_hash")
+  displayName  String        @map("display_name")
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
+  roles        UserRole[]
+  series       VideoSeries[]
+  episodes     Episode[]
+  jobs         JobTask[]
+  audits       AuditLog[]
+
+  @@map("users")
+}
+
+model Role {
+  id        String     @id @default(cuid())
+  code      String     @unique
+  name      String
+  createdAt DateTime   @default(now()) @map("created_at")
+  users     UserRole[]
+
+  @@map("roles")
+}
+
+model UserRole {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id")
+  roleId    String   @map("role_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@map("user_roles")
+}
+
+model VideoSeries {
+  id               String   @id @default(cuid())
+  title            String
+  description      String?  @db.Text
+  style            String   @db.Text
+  characterProfile String   @map("character_profile") @db.Text
+  coverAssetId     String?  @map("cover_asset_id")
+  videoCount       Int      @default(0) @map("video_count")
+  createdBy        String   @map("created_by")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  creator         User                   @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  coverAsset      MediaAsset?            @relation("SeriesCover", fields: [coverAssetId], references: [id], onDelete: SetNull)
+  referenceAssets SeriesReferenceAsset[]
+  characters      SeriesCharacter[]
+  episodes        Episode[]
+
+  @@map("video_series")
+}
+
+model SeriesCharacter {
+  id                String   @id @default(cuid())
+  seriesId          String   @map("series_id")
+  name              String
+  profileText       String   @map("profile_text") @db.Text
+  imageAssetId      String?  @map("image_asset_id")
+  referenceImageUrl String?  @map("reference_image_url") @db.Text
+  prompt            String?  @db.Text
+  isConfirmed       Boolean  @default(true) @map("is_confirmed")
+  sortOrder         Int      @default(0) @map("sort_order")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  series     VideoSeries @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+  imageAsset MediaAsset? @relation("SeriesCharacterImage", fields: [imageAssetId], references: [id], onDelete: SetNull)
+
+  @@index([seriesId, sortOrder])
+  @@map("series_characters")
+}
+
+model SeriesReferenceAsset {
+  id            String   @id @default(cuid())
+  seriesId      String   @map("series_id")
+  mediaAssetId  String   @map("media_asset_id")
+  referenceType String   @map("reference_type")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  series VideoSeries @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+  media  MediaAsset  @relation(fields: [mediaAssetId], references: [id], onDelete: Cascade)
+
+  @@map("series_reference_assets")
+}
+
+model Episode {
+  id        String        @id @default(cuid())
+  seriesId  String        @map("series_id")
+  title     String
+  status    EpisodeStatus @default(DRAFT)
+  createdBy String        @map("created_by")
+  createdAt DateTime      @default(now()) @map("created_at")
+  updatedAt DateTime      @updatedAt @map("updated_at")
+
+  series       VideoSeries       @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+  creator      User              @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  scripts      EpisodeScript[]
+  scenes       StoryboardScene[]
+  compositions Composition[]
+  jobs         JobTask[]
+
+  @@map("episodes")
+}
+
+model EpisodeScript {
+  id            String   @id @default(cuid())
+  episodeId     String   @map("episode_id")
+  rawInput      Json     @map("raw_input")
+  asrText       String?  @map("asr_text") @db.LongText
+  rewrittenText String?  @map("rewritten_text") @db.LongText
+  confirmedText String?  @map("confirmed_text") @db.LongText
+  version       Int      @default(1)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  episode Episode @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+
+  @@map("episode_scripts")
+}
+
+model StoryboardScene {
+  id                      String   @id @default(cuid())
+  episodeId               String   @map("episode_id")
+  sceneIndex              Int      @map("scene_index")
+  scriptText              String   @map("script_text") @db.Text
+  keyframePrompt          String?  @map("keyframe_prompt") @db.LongText
+  keyframePromptConfirmed Boolean  @default(false) @map("keyframe_prompt_confirmed")
+  clipPrompt              String?  @map("clip_prompt") @db.LongText
+  clipPromptConfirmed     Boolean  @default(false) @map("clip_prompt_confirmed")
+  durationSec             Int      @default(4) @map("duration_sec")
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
+
+  episode   Episode         @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  keyframes SceneKeyframe[]
+  clips     SceneClip[]
+  jobs      JobTask[]
+
+  @@unique([episodeId, sceneIndex])
+  @@map("storyboard_scenes")
+}
+
+model SceneKeyframe {
+  id           String   @id @default(cuid())
+  sceneId      String   @map("scene_id")
+  mediaAssetId String   @map("media_asset_id")
+  prompt       String   @db.Text
+  version      Int      @default(1)
+  isConfirmed  Boolean  @default(true) @map("is_confirmed")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  scene StoryboardScene @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+  media MediaAsset      @relation(fields: [mediaAssetId], references: [id], onDelete: Cascade)
+
+  @@map("scene_keyframes")
+}
+
+model SceneClip {
+  id           String   @id @default(cuid())
+  sceneId      String   @map("scene_id")
+  mediaAssetId String   @map("media_asset_id")
+  prompt       String   @db.Text
+  version      Int      @default(1)
+  isConfirmed  Boolean  @default(true) @map("is_confirmed")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  scene StoryboardScene @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+  media MediaAsset      @relation(fields: [mediaAssetId], references: [id], onDelete: Cascade)
+
+  @@map("scene_clips")
+}
+
+model Composition {
+  id               String    @id @default(cuid())
+  episodeId        String    @map("episode_id")
+  transitionConfig Json?     @map("transition_config")
+  narrationAssetId String?   @map("narration_asset_id")
+  subtitleConfig   Json?     @map("subtitle_config")
+  outputAssetId    String?   @map("output_asset_id")
+  status           JobStatus @default(PENDING)
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  episode   Episode     @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  narration MediaAsset? @relation("NarrationAsset", fields: [narrationAssetId], references: [id], onDelete: SetNull)
+  output    MediaAsset? @relation("OutputAsset", fields: [outputAssetId], references: [id], onDelete: SetNull)
+  jobs      JobTask[]
+
+  @@map("compositions")
+}
+
+model MediaAsset {
+  id         String    @id @default(cuid())
+  bucket     String
+  objectKey  String    @map("object_key")
+  mediaType  MediaType @map("media_type")
+  mimeType   String    @map("mime_type")
+  sizeBytes  Int?      @map("size_bytes")
+  durationMs Int?      @map("duration_ms")
+  width      Int?
+  height     Int?
+  checksum   String?
+  provider   String?
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  seriesCovers     VideoSeries[]          @relation("SeriesCover")
+  seriesReferences SeriesReferenceAsset[]
+  seriesCharacters SeriesCharacter[]      @relation("SeriesCharacterImage")
+  keyframes        SceneKeyframe[]
+  clips            SceneClip[]
+  narrationFor     Composition[]          @relation("NarrationAsset")
+  outputFor        Composition[]          @relation("OutputAsset")
+
+  @@unique([bucket, objectKey])
+  @@map("media_assets")
+}
+
+model JobTask {
+  id            String    @id @default(cuid())
+  type          JobType
+  provider      String
+  status        JobStatus @default(PENDING)
+  payload       Json
+  result        Json?
+  errorMessage  String?   @map("error_message") @db.Text
+  providerError Json?     @map("provider_error")
+  retryCount    Int       @default(0) @map("retry_count")
+  maxRetries    Int       @default(3) @map("max_retries")
+  nextRunAt     DateTime? @map("next_run_at")
+  startedAt     DateTime? @map("started_at")
+  finishedAt    DateTime? @map("finished_at")
+  episodeId     String?   @map("episode_id")
+  sceneId       String?   @map("scene_id")
+  compositionId String?   @map("composition_id")
+  createdBy     String    @map("created_by")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  episode     Episode?         @relation(fields: [episodeId], references: [id], onDelete: SetNull)
+  scene       StoryboardScene? @relation(fields: [sceneId], references: [id], onDelete: SetNull)
+  composition Composition?     @relation(fields: [compositionId], references: [id], onDelete: SetNull)
+  creator     User             @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+
+  @@map("job_tasks")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String   @map("actor_id")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@map("audit_logs")
+}

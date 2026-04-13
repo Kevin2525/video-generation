@@ -1,0 +1,13 @@
+{
+  "/_not-found/page": "/_not-found",
+  "/episodes/[id]/studio/clips/page": "/episodes/[id]/studio/clips",
+  "/episodes/[id]/studio/keyframes/page": "/episodes/[id]/studio/keyframes",
+  "/episodes/[id]/studio/compose/page": "/episodes/[id]/studio/compose",
+  "/episodes/[id]/studio/script/page": "/episodes/[id]/studio/script",
+  "/episodes/[id]/studio/page": "/episodes/[id]/studio",
+  "/login/page": "/login",
+  "/series/[id]/page": "/series/[id]",
+  "/page": "/",
+  "/series/page": "/series",
+  "/series/new/page": "/series/new"
+}
