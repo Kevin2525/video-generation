@@ -551,17 +551,33 @@ export class JobTaskProcessor extends WorkerHost {
         }
       }
 
-      const mediaAsset = success
-        ? await this.mediaService.createExternalMedia(
+      let mediaAsset;
+      if (success) {
+        try {
+          mediaAsset = await this.mediaService.createExternalMedia(
             generatedVideoUrl,
             MediaType.VIDEO,
             "video/mp4",
             usedProvider,
-          )
-        : await this.createFallbackClipFromImageUrl(
+          );
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          this.logger.warn(
+            `Scene ${scene.id} clip media persist failed, fallback clip is used: ${message}`,
+          );
+          mediaAsset = await this.createFallbackClipFromImageUrl(
             keyframeUrl,
             scene.durationSec,
           );
+          success = false;
+        }
+      } else {
+        mediaAsset = await this.createFallbackClipFromImageUrl(
+          keyframeUrl,
+          scene.durationSec,
+        );
+      }
 
       if (!success) {
         this.logger.warn(

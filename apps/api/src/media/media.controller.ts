@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   Post,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -19,6 +20,7 @@ import { CreateUploadUrlDto } from './dto/create-upload-url.dto';
 import { RegisterMediaDto } from './dto/register-media.dto';
 import { UploadMediaDto } from './dto/upload-media.dto';
 import { MediaService } from './media.service';
+import { Response } from 'express';
 
 @Controller('media')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -61,5 +63,25 @@ export class MediaController {
   @Get(':id/presigned-url')
   getPresignedUrl(@Param('id') mediaId: string) {
     return this.mediaService.getPresignedReadUrl(mediaId);
+  }
+}
+
+@Controller('media')
+export class MediaPublicController {
+  constructor(private readonly mediaService: MediaService) {}
+
+  @Get(':id/proxy')
+  async proxyMedia(@Param('id') mediaId: string, @Res() res: Response) {
+    const media = await this.mediaService.getProxyReadableMedia(mediaId);
+    if ('redirectUrl' in media && media.redirectUrl) {
+      return res.redirect(media.redirectUrl);
+    }
+
+    res.setHeader('Content-Type', media.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    if (media.sizeBytes && media.sizeBytes > 0) {
+      res.setHeader('Content-Length', String(media.sizeBytes));
+    }
+    return res.send(media.buffer);
   }
 }

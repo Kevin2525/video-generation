@@ -1,4 +1,4 @@
-import { Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MediaType, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -14,10 +14,12 @@ import axios from 'axios';
 
 @Injectable()
 export class MediaService {
+  private readonly logger = new Logger(MediaService.name);
   private readonly s3: S3Client;
   private readonly bucket: string;
   private readonly endpoint?: string;
   private readonly publicReadBaseUrl?: string;
+  private readonly apiPublicBaseUrl?: string;
   private readonly inlineImageMaxBytes: number;
 
   constructor(
@@ -28,6 +30,7 @@ export class MediaService {
     this.endpoint = this.configService.get<string>('S3_ENDPOINT');
     const configuredPublicReadBaseUrl = this.configService.get<string>('S3_PUBLIC_BASE_URL')?.trim();
     this.publicReadBaseUrl = configuredPublicReadBaseUrl || undefined;
+    this.apiPublicBaseUrl = this.resolveApiPublicBaseUrl();
     const configuredInlineMaxBytes = Number(
       this.configService.get<string>('MODEL_INLINE_IMAGE_MAX_BYTES') ?? 4 * 1024 * 1024,
     );
@@ -98,6 +101,16 @@ export class MediaService {
       };
     }
 
+    if (this.shouldUseProxyReadUrl()) {
+      const proxyUrl = this.buildMediaProxyUrl(media.id);
+      if (proxyUrl) {
+        return {
+          ...media,
+          url: proxyUrl,
+        };
+      }
+    }
+
     const command = new GetObjectCommand({
       Bucket: media.bucket,
       Key: media.objectKey,
@@ -109,6 +122,35 @@ export class MediaService {
       ...media,
       url,
     };
+  }
+
+  async getProxyReadableMedia(mediaId: string) {
+    const media = await this.prisma.mediaAsset.findUnique({ where: { id: mediaId } });
+    if (!media) {
+      throw new NotFoundException('Media asset not found');
+    }
+
+    if (media.bucket === 'external') {
+      return {
+        redirectUrl: media.objectKey,
+        mimeType: media.mimeType || 'application/octet-stream',
+        sizeBytes: media.sizeBytes ?? undefined,
+      } as const;
+    }
+
+    const object = await this.s3.send(
+      new GetObjectCommand({
+        Bucket: media.bucket,
+        Key: media.objectKey,
+      }),
+    );
+    const buffer = await this.readObjectBodyAsBuffer(object.Body);
+
+    return {
+      buffer,
+      mimeType: media.mimeType || 'application/octet-stream',
+      sizeBytes: media.sizeBytes ?? buffer.length,
+    } as const;
   }
 
   getPublicObjectUrl(bucket: string, objectKey: string) {
@@ -196,7 +238,17 @@ export class MediaService {
   async createExternalMedia(url: string, mediaType: MediaType, mimeType: string, provider: string) {
     const normalizedUrl = url.trim();
     if (this.shouldMirrorExternal(normalizedUrl)) {
-      return this.mirrorExternalMedia(normalizedUrl, mediaType, mimeType, provider);
+      try {
+        return await this.mirrorExternalMedia(normalizedUrl, mediaType, mimeType, provider);
+      } catch (error) {
+        // For remote HTTP assets, fall back to external URL mode if mirror download is unstable.
+        if (!normalizedUrl.startsWith('data:')) {
+          const reason = error instanceof Error ? error.message : String(error);
+          this.logger.warn(`Mirror external media failed, fallback to direct external url: ${reason}`);
+        } else {
+          throw error;
+        }
+      }
     }
     try {
       return await this.prisma.mediaAsset.create({
@@ -298,6 +350,36 @@ export class MediaService {
     return url.length > 180 || url.startsWith('data:');
   }
 
+  private shouldUseProxyReadUrl() {
+    const endpoint = (this.endpoint ?? '').toLowerCase();
+    if (!endpoint) return false;
+    return endpoint.includes('127.0.0.1') || endpoint.includes('localhost');
+  }
+
+  private buildMediaProxyUrl(mediaId: string) {
+    if (!this.apiPublicBaseUrl) return null;
+    const normalizedBase = this.apiPublicBaseUrl.replace(/\/+$/, '');
+    return `${normalizedBase}/api/media/${encodeURIComponent(mediaId)}/proxy`;
+  }
+
+  private resolveApiPublicBaseUrl() {
+    const explicit = this.configService.get<string>('API_PUBLIC_BASE_URL')?.trim();
+    if (explicit) {
+      return explicit.replace(/\/+$/, '');
+    }
+
+    const corsOrigin = this.configService.get<string>('CORS_ORIGIN')?.trim();
+    const port = this.configService.get<number>('PORT', 4000);
+    if (!corsOrigin) return undefined;
+    try {
+      const originUrl = new URL(corsOrigin);
+      originUrl.port = String(port);
+      return originUrl.toString().replace(/\/+$/, '');
+    } catch {
+      return undefined;
+    }
+  }
+
   private async mirrorExternalMedia(
     url: string,
     mediaType: MediaType,
@@ -342,19 +424,36 @@ export class MediaService {
       };
     }
 
-    const response = await axios.get<ArrayBuffer>(url, {
-      responseType: 'arraybuffer',
-      timeout: 30000,
-    });
-    const headerMime =
-      (typeof response.headers?.['content-type'] === 'string' ? response.headers['content-type'] : undefined) ||
-      fallbackMimeType ||
-      'application/octet-stream';
+    const timeoutMs = this.externalDownloadTimeoutMs();
+    const maxRetries = this.externalDownloadMaxRetries();
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+      try {
+        const response = await axios.get<ArrayBuffer>(url, {
+          responseType: 'arraybuffer',
+          timeout: timeoutMs,
+        });
+        const headerMime =
+          (typeof response.headers?.['content-type'] === 'string' ? response.headers['content-type'] : undefined) ||
+          fallbackMimeType ||
+          'application/octet-stream';
 
-    return {
-      buffer: Buffer.from(response.data),
-      mimeType: headerMime.split(';')[0].trim(),
-    };
+        return {
+          buffer: Buffer.from(response.data),
+          mimeType: headerMime.split(';')[0].trim(),
+        };
+      } catch (error) {
+        lastError = error;
+        if (!this.shouldRetryExternalDownload(error) || attempt >= maxRetries) {
+          break;
+        }
+        const backoffMs = this.externalDownloadRetryBackoffMs(attempt);
+        await this.sleep(backoffMs);
+      }
+    }
+
+    const reason = lastError instanceof Error ? lastError.message : String(lastError);
+    throw new InternalServerErrorException(`External media download failed: ${reason}`);
   }
 
   private extensionFromMime(mimeType: string, mediaType: MediaType) {
@@ -372,6 +471,54 @@ export class MediaService {
 
   private isUniqueConstraintError(error: unknown) {
     return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+  }
+
+  private externalDownloadTimeoutMs() {
+    const raw = this.configService.get<string>('EXTERNAL_DOWNLOAD_TIMEOUT_MS');
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+    return 60000;
+  }
+
+  private externalDownloadMaxRetries() {
+    const raw = this.configService.get<string>('EXTERNAL_DOWNLOAD_MAX_RETRIES');
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(Math.floor(parsed), 5);
+    }
+    return 3;
+  }
+
+  private externalDownloadRetryBackoffMs(attempt: number) {
+    const base = 1200;
+    return Math.min(base * 2 ** Math.max(attempt - 1, 0), 8000);
+  }
+
+  private shouldRetryExternalDownload(error: unknown) {
+    if (!axios.isAxiosError(error)) {
+      const message = error instanceof Error ? error.message : String(error);
+      return /stream has been aborted|timeout|timed out/i.test(message);
+    }
+
+    const status = error.response?.status;
+    if (status && (status === 408 || status === 429 || status >= 500)) {
+      return true;
+    }
+
+    const code = (error.code ?? '').toUpperCase();
+    if (
+      ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ERR_BAD_RESPONSE', 'ERR_NETWORK'].includes(code)
+    ) {
+      return true;
+    }
+
+    return /stream has been aborted|timeout|timed out/i.test(error.message ?? '');
+  }
+
+  private sleep(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   private normalizeInlineMimeType(mimeType?: string | null) {

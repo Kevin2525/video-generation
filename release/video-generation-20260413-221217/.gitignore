@@ -1,0 +1,14 @@
+node_modules
+.codex
+.env
+.env.*
+!.env.example
+apps/**/.env
+apps/**/.next
+apps/**/.next-dev
+apps/**/dist
+apps/**/coverage
+apps/api/prisma/migrations
+*.log
+.DS_Store
+.tmp

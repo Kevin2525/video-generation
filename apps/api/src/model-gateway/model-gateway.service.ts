@@ -307,28 +307,31 @@ export class ModelGatewayService {
     const imageTimeoutMs = this.imageHttpTimeoutMs();
     const maxRetries = this.imageGenerateMaxRetries();
     let lastError: unknown;
+    const requestImage = async (referenceImageUrl?: string) => {
+      return this.isEndpointId(endpoint)
+        ? this.callDoubaoImageByEndpointId(
+            endpoint,
+            apiKey,
+            input.prompt,
+            referenceImageUrl,
+            imageTimeoutMs,
+          )
+        : axios.post(
+            endpoint,
+            {
+              prompt: input.prompt,
+              referenceImageUrl,
+            },
+            {
+              headers: { Authorization: `Bearer ${apiKey}` },
+              timeout: imageTimeoutMs,
+            },
+          );
+    };
 
     for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
       try {
-        const response = this.isEndpointId(endpoint)
-          ? await this.callDoubaoImageByEndpointId(
-              endpoint,
-              apiKey,
-              input.prompt,
-              input.referenceImageUrl,
-              imageTimeoutMs,
-            )
-          : await axios.post(
-              endpoint,
-              {
-                prompt: input.prompt,
-                referenceImageUrl: input.referenceImageUrl,
-              },
-              {
-                headers: { Authorization: `Bearer ${apiKey}` },
-                timeout: imageTimeoutMs,
-              },
-            );
+        const response = await requestImage(input.referenceImageUrl);
 
         const imageUrl = this.pickUrl(response.data, [
           "imageUrl",
@@ -345,13 +348,46 @@ export class ModelGatewayService {
           provider: "doubao",
         };
       } catch (error) {
-        lastError = error;
-        const shouldRetry = this.shouldRetryImageError(error);
+        let effectiveError: unknown = error;
+        if (
+          input.referenceImageUrl &&
+          this.isReferenceImageDownloadError(error)
+        ) {
+          this.logger.warn(
+            "Doubao image reference download failed, retrying once without reference image",
+          );
+          try {
+            const responseWithoutReference = await requestImage();
+            const imageUrlWithoutReference = this.pickUrl(
+              responseWithoutReference.data,
+              ["imageUrl", "image_url", "url"],
+            );
+            if (!imageUrlWithoutReference) {
+              throw new Error(
+                "Doubao image response missing image url after reference fallback",
+              );
+            }
+            return {
+              imageUrl: imageUrlWithoutReference,
+              raw: {
+                ...((responseWithoutReference.data as object) ?? {}),
+                provider: "doubao",
+                referenceFallback: true,
+              },
+              provider: "doubao",
+            };
+          } catch (fallbackError) {
+            effectiveError = fallbackError;
+          }
+        }
+
+        lastError = effectiveError;
+        const shouldRetry = this.shouldRetryImageError(effectiveError);
         if (!shouldRetry || attempt >= maxRetries) {
           break;
         }
         const waitMs = this.imageRetryBackoffMs(attempt);
-        const reason = this.formatProviderError(error);
+        const reason = this.formatProviderError(effectiveError);
         this.logger.warn(
           `Doubao image generation attempt ${attempt}/${maxRetries} failed, retrying in ${waitMs}ms: ${reason}`,
         );
@@ -390,6 +426,7 @@ export class ModelGatewayService {
   async generateVideo(input: GenerateVideoInput) {
     const provider = input.provider ?? "doubao";
     const isSeedDance = provider === "seeddance";
+    const videoTimeoutMs = this.videoHttpTimeoutMs(provider);
     const endpoint = this.configService.get<string>(
       isSeedDance ? "SEEDDANCE_VIDEO_ENDPOINT" : "DOUBAO_VIDEO_ENDPOINT",
     );
@@ -415,6 +452,7 @@ export class ModelGatewayService {
               input.prompt,
               input.imageUrl,
               input.durationSec ?? 4,
+              videoTimeoutMs,
             )
           : await axios.post(
               endpoint,
@@ -429,7 +467,7 @@ export class ModelGatewayService {
               },
               {
                 headers: { Authorization: `Bearer ${apiKey}` },
-                timeout: this.modelHttpTimeoutMs(),
+                timeout: videoTimeoutMs,
               },
             );
 
@@ -935,6 +973,7 @@ export class ModelGatewayService {
     prompt: string,
     imageUrl?: string,
     durationSec = 4,
+    timeoutMs?: number,
   ) {
     const taskBaseUrl =
       this.configService.get<string>("DOUBAO_VIDEO_BASE_URL") ??
@@ -963,7 +1002,7 @@ export class ModelGatewayService {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
         },
-        timeout: this.modelHttpTimeoutMs(),
+        timeout: timeoutMs ?? this.videoHttpTimeoutMs("doubao"),
       },
     );
 
@@ -986,7 +1025,7 @@ export class ModelGatewayService {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
         },
-        timeout: this.modelHttpTimeoutMs(),
+        timeout: timeoutMs ?? this.videoHttpTimeoutMs("doubao"),
       });
       const statusPayload =
         statusResp.data?.data && typeof statusResp.data.data === "object"
@@ -1247,6 +1286,33 @@ export class ModelGatewayService {
     return 20000;
   }
 
+  private videoHttpTimeoutMs(provider?: string): number {
+    const normalized = (provider ?? "").toLowerCase();
+    const providerKey =
+      normalized === "seeddance"
+        ? "SEEDDANCE_VIDEO_TIMEOUT_MS"
+        : "DOUBAO_VIDEO_TIMEOUT_MS";
+    const providerRaw = this.configService.get<string>(providerKey);
+    const providerParsed = Number(providerRaw);
+    if (Number.isFinite(providerParsed) && providerParsed > 0) {
+      return providerParsed;
+    }
+
+    const sharedRaw = this.configService.get<string>("VIDEO_HTTP_TIMEOUT_MS");
+    const sharedParsed = Number(sharedRaw);
+    if (Number.isFinite(sharedParsed) && sharedParsed > 0) {
+      return sharedParsed;
+    }
+
+    const commonRaw = this.configService.get<string>("MODEL_HTTP_TIMEOUT_MS");
+    const commonParsed = Number(commonRaw);
+    if (Number.isFinite(commonParsed) && commonParsed > 0) {
+      return commonParsed;
+    }
+
+    return 90000;
+  }
+
   private imageHttpTimeoutMs(): number {
     const specificRaw = this.configService.get<string>(
       "DOUBAO_IMAGE_TIMEOUT_MS",
@@ -1320,6 +1386,15 @@ export class ModelGatewayService {
     }
 
     return false;
+  }
+
+  private isReferenceImageDownloadError(error: unknown): boolean {
+    const message = this.formatProviderError(error).toLowerCase();
+    return (
+      message.includes("downloading url") ||
+      message.includes("error while downloading") ||
+      message.includes("timeout while downloading")
+    );
   }
 
   private formatProviderError(error: unknown): string {
